@@ -1,0 +1,147 @@
+"""FastAPI entry point: option search, activity save, and the voice WebSocket."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import ValidationError
+
+from .catalog import Catalog
+from .config import get_settings
+from .db import Database
+from .form_spec import ACTIVITY_FORMATS, FIELD_LABELS, MAX_FILE_BYTES, MAX_FILES, OPTION_KINDS, REQUIRED_FIELDS
+from .live_session import VoiceBridge
+from .notes import sanitize_notes
+from .schemas import ActivityCreate, FormSnapshot, Option
+from .validation import validate_snapshot
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+settings = get_settings()
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    db = Database(settings.database_path)
+    app.state.db = db
+    app.state.catalog = db.load_catalog()
+    settings.upload_dir.mkdir(parents=True, exist_ok=True)
+    yield
+
+
+app = FastAPI(title="Activity Voice Assistant", lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.allowed_origins,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def catalog() -> Catalog:
+    return app.state.catalog
+
+
+@app.get("/api/health")
+def health() -> dict:
+    return {"ok": True, "gemini_configured": settings.gemini_api_key is not None, "model": settings.live_model}
+
+
+@app.get("/api/meta")
+def meta() -> dict:
+    return {
+        "activity_formats": ACTIVITY_FORMATS,
+        "required_fields": list(REQUIRED_FIELDS),
+        "field_labels": FIELD_LABELS,
+        "max_files": MAX_FILES,
+        "max_file_bytes": MAX_FILE_BYTES,
+        "strict_validation": settings.strict_validation,
+    }
+
+
+@app.get("/api/options/{kind}")
+def search_options(kind: str, q: str = Query("", max_length=100), limit: int = Query(10, ge=1, le=50)) -> list[dict]:
+    if kind not in OPTION_KINDS:
+        raise HTTPException(404, f"unknown option kind {kind}")
+    return [s.option.to_option().model_dump() for s in catalog().search(kind, q, limit)]
+
+
+def _safe_filename(name: str) -> str:
+    name = re.sub(r"[^A-Za-z0-9._ -]+", "_", name).strip(" .")
+    return name[:120] or "file"
+
+
+@app.post("/api/activities")
+async def create_activity(activity: str = Form(...), files: list[UploadFile] = File(default=[])) -> dict:
+    try:
+        data = ActivityCreate.model_validate(json.loads(activity))
+    except (json.JSONDecodeError, ValidationError) as e:
+        raise HTTPException(422, f"invalid activity: {e}") from e
+    if len(files) > MAX_FILES:
+        raise HTTPException(422, f"at most {MAX_FILES} files")
+
+    cat = catalog()
+
+    def canonical(o: Option | None, kind: str) -> Option | None:
+        """Catalog options are replaced by the server's copy; others are kept as given."""
+        if o is None:
+            return None
+        known = cat.get(o.id, kind)
+        return known.to_option() if known else Option(id=o.id[:80], label=o.label.strip()[:300], sublabel=o.sublabel)
+
+    snapshot = FormSnapshot(
+        fund_client=canonical(data.fund_client, "clients"),
+        corporate_access=data.corporate_access,
+        deal=canonical(data.deal, "deals"),
+        date=data.date,
+        time=data.time,
+        topic=data.topic.strip(),
+        activity_format=data.activity_format.strip(),
+        companies=[o for o in (canonical(c, "companies") for c in data.companies) if o],
+        research=[o for o in (canonical(r, "research") for r in data.research) if o],
+        cc_internal_team=data.cc_internal_team,
+        notes_html=sanitize_notes(data.notes_html),
+        files=[f.filename or "file" for f in files],
+    )
+    problems = validate_snapshot(snapshot, cat, settings.strict_validation)
+    if problems:
+        raise HTTPException(422, {"problems": problems})
+
+    contents: list[tuple[str, bytes]] = []
+    for f in files:
+        content = await f.read(MAX_FILE_BYTES + 1)
+        if len(content) > MAX_FILE_BYTES:
+            raise HTTPException(413, f"{f.filename} is larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
+        contents.append((_safe_filename(f.filename or "file"), content))
+
+    payload = snapshot.model_dump(exclude={"sources", "notes_text", "files"})
+    saved = app.state.db.save_activity(payload, data.transcription, [name for name, _ in contents])
+    folder = settings.upload_dir / saved["id"]
+    for name, content in contents:
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_bytes(content)
+    return {"ok": True, **saved, "files": [name for name, _ in contents]}
+
+
+@app.get("/api/activities")
+def list_activities(limit: int = Query(20, ge=1, le=100)) -> list[dict]:
+    return app.state.db.list_activities(limit)
+
+
+@app.websocket("/ws/voice")
+async def voice(ws: WebSocket) -> None:
+    origin = ws.headers.get("origin")
+    if origin and origin not in settings.allowed_origins:
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    bridge = VoiceBridge(ws, settings, catalog())
+    await bridge.run()
+    try:
+        await ws.close()
+    except RuntimeError:
+        pass
