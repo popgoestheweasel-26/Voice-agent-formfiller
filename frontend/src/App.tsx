@@ -5,6 +5,7 @@ import { ReviewDialog } from "./components/ReviewDialog";
 import { Toasts } from "./components/Toasts";
 import { VoiceAssistant } from "./components/VoiceAssistant";
 import { fetchMeta } from "./lib/api";
+import { configureTts } from "./voice/tts";
 import { useUiStore } from "./state/uiStore";
 
 export default function App() {
@@ -16,7 +17,7 @@ export default function App() {
   const [reviewed, setReviewed] = useState(false);
 
   useEffect(() => {
-    fetchMeta().then(setMeta).catch(() => toast("Could not reach the backend. Start it on port 8000.", "error"));
+    fetchMeta().then((m) => { setMeta(m); configureTts(m.tts_engine !== "browser"); }).catch(() => toast("Could not reach the backend. Start it on port 8000.", "error"));
   }, [setMeta, toast]);
 
   // After a review has been opened once, keep highlighting missing required fields.

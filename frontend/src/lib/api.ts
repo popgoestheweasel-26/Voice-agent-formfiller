@@ -1,4 +1,10 @@
-import type { FormValues, Meta, Option, OptionKind } from "../types";
+import type { FormValues, Meta, Option, OptionKind, ProviderHealth } from "../types";
+
+export async function fetchProviderHealth(): Promise<ProviderHealth> {
+  const r = await fetch("/api/providers/health");
+  if (!r.ok) throw new Error(`health: ${r.status}`);
+  return r.json();
+}
 
 export async function fetchMeta(): Promise<Meta> {
   const r = await fetch("/api/meta");

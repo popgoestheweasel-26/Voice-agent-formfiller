@@ -6,7 +6,14 @@ import { submitActivity } from "../lib/submit";
 import { validateForm } from "../lib/validation";
 import { useFormStore } from "../state/formStore";
 import { useUiStore } from "../state/uiStore";
-import type { FieldKey } from "../types";
+import type { FieldKey, FieldSource } from "../types";
+import { useVoice } from "../voice/voiceSession";
+
+const SOURCE_TAG: Record<FieldSource, { text: string; cls: string }> = {
+  voice: { text: "AI", cls: "bg-violet-100 text-violet-700" },
+  manual: { text: "Manual", cls: "bg-slate-200 text-slate-700" },
+  default: { text: "Default", cls: "bg-slate-100 text-slate-500" },
+};
 
 /** Review stage. Saving happens only from here: the Confirm button, or a spoken
  *  confirmation that the backend has verified while this dialog is open. */
@@ -17,6 +24,7 @@ export function ReviewDialog() {
   const v = useFormStore((s) => s.values);
   const sources = useFormStore((s) => s.sources);
   const pendingText = useFormStore((s) => s.pendingText);
+  const clarification = useVoice((s) => s.clarification);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   if (!open) return null;
@@ -80,7 +88,11 @@ export function ReviewDialog() {
                 <div key={field} className={`flex items-start gap-4 py-2.5 ${problem ? "bg-red-50/60" : ""}`}>
                   <dt className="w-48 shrink-0 text-sm font-medium text-slate-600">
                     {FIELD_LABELS[field]}
-                    {sources[field] === "voice" && <Sparkles size={12} className="ml-1 inline text-violet-600" aria-label="filled by voice" />}
+                    {sources[field] && (
+                      <span className={`ml-1.5 rounded px-1 py-px text-[10px] font-medium ${SOURCE_TAG[sources[field]!].cls}`}>
+                        {SOURCE_TAG[sources[field]!].text}
+                      </span>
+                    )}
                   </dt>
                   <dd className="flex-1 whitespace-pre-wrap text-sm text-slate-900">
                     {value || <span className="text-slate-400">—</span>}
@@ -93,6 +105,23 @@ export function ReviewDialog() {
               );
             })}
           </dl>
+          {clarification && (
+            <p className="mt-3 flex items-start gap-2 rounded-md bg-sky-50 px-3 py-2 text-sm text-sky-800">
+              <Sparkles size={14} className="mt-0.5 shrink-0" /> Unresolved: {clarification}
+            </p>
+          )}
+          {notes && sources.notes === "voice" && (
+            <details className="mt-3 rounded-md border px-3 py-2 text-sm" open>
+              <summary className="cursor-pointer font-medium text-slate-700">AI-generated notes</summary>
+              <p className="mt-1 whitespace-pre-wrap text-slate-800">{notes}</p>
+            </details>
+          )}
+          <details className="mt-3 rounded-md border px-3 py-2 text-sm">
+            <summary className="cursor-pointer font-medium text-slate-700">Original transcription</summary>
+            <p className="mt-1 whitespace-pre-wrap text-slate-700" data-testid="review-transcription">
+              {v.transcription || "Nothing was dictated."}
+            </p>
+          </details>
           {error && <p className="mt-3 text-sm text-red-600">{error}</p>}
         </div>
         <div className="flex justify-end gap-3 border-t px-6 py-4">

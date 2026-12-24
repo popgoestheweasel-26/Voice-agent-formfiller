@@ -1,6 +1,6 @@
 """Sanitising of model-written Notes HTML.
 
-Gemini writes notes as simple HTML. Only a small set of formatting tags reaches the
+The model writes notes as simple HTML. Only a small set of formatting tags reaches the
 rich-text editor; attributes, scripts and anything else are dropped. Plain text (no tags)
 is turned into paragraphs and bullet lists.
 """

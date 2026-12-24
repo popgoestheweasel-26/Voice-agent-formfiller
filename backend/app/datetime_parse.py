@@ -1,6 +1,6 @@
 """Deterministic date and time resolution for spoken expressions.
 
-Gemini passes either an ISO value or the user's own phrase ("last Monday", "3 pm").
+The model passes either an ISO value or the user's own phrase ("last Monday", "3 pm").
 Resolving it here, against the user's local "today", keeps the result testable and stops
 the model from silently guessing. Ambiguous input returns an error the assistant must ask
 about; assumptions (such as an unstated year) are reported back so it can mention them.

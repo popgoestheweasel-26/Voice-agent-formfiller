@@ -36,11 +36,11 @@ class Database:
         path.parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.executescript(SCHEMA)
-            if conn.execute("SELECT COUNT(*) FROM options").fetchone()[0] == 0:
-                conn.executemany(
-                    "INSERT INTO options (id, kind, label, sublabel, aliases) VALUES (?, ?, ?, ?, ?)",
-                    [(i, k, l, s, json.dumps(a)) for i, k, l, s, a in SEED_OPTIONS],
-                )
+            # Demo catalog: add any seed rows that are missing (existing rows are untouched).
+            conn.executemany(
+                "INSERT OR IGNORE INTO options (id, kind, label, sublabel, aliases) VALUES (?, ?, ?, ?, ?)",
+                [(i, k, l, s, json.dumps(a)) for i, k, l, s, a in SEED_OPTIONS],
+            )
 
     def _connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path)

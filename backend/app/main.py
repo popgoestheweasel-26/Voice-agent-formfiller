@@ -1,21 +1,25 @@
-"""FastAPI entry point: option search, activity save, and the voice WebSocket."""
+"""FastAPI entry point: option search, provider health, activity save, speech output, voice WebSocket."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import ValidationError
+from pydantic import BaseModel, Field, ValidationError
 
 from .catalog import Catalog
 from .config import get_settings
 from .db import Database
 from .form_spec import ACTIVITY_FORMATS, FIELD_LABELS, MAX_FILE_BYTES, MAX_FILES, OPTION_KINDS, REQUIRED_FIELDS
-from .live_session import VoiceBridge
+from .providers.base import ProviderError
+from .providers.piper_tts import MAX_TTS_CHARS
+from .providers.registry import Providers
+from .voice_ws import VoiceSession
 from .notes import sanitize_notes
 from .schemas import ActivityCreate, FormSnapshot, Option
 from .validation import validate_snapshot
@@ -30,6 +34,23 @@ async def lifespan(app: FastAPI):
     app.state.db = db
     app.state.catalog = db.load_catalog()
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
+    app.state.providers = Providers(settings)
+    app.state.sessions = 0
+    if settings.whisper_preload:
+        # Load Whisper once, in the background, so the first utterance is not slow.
+        async def preload() -> None:
+            try:
+                await asyncio.to_thread(app.state.providers.whisper().preload)
+            except Exception as e:  # noqa: BLE001
+                logging.getLogger("whisper").warning("whisper preload failed: %s", e)
+        app.state.preload = asyncio.create_task(preload())
+    if settings.tts_engine == "piper" and settings.piper_preload:
+        async def preload_piper() -> None:
+            try:
+                await asyncio.to_thread(app.state.providers.piper().preload)
+            except Exception as e:  # noqa: BLE001
+                logging.getLogger("piper").warning("piper preload failed: %s", e)
+        app.state.preload_piper = asyncio.create_task(preload_piper())
     yield
 
 
@@ -48,7 +69,13 @@ def catalog() -> Catalog:
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"ok": True, "gemini_configured": settings.gemini_api_key is not None, "model": settings.live_model}
+    return {"ok": True}
+
+
+@app.get("/api/providers/health")
+async def providers_health() -> dict:
+    """Status of Whisper, Ollama and Piper. Only local services are checked."""
+    return await app.state.providers.health()
 
 
 @app.get("/api/meta")
@@ -60,7 +87,27 @@ def meta() -> dict:
         "max_files": MAX_FILES,
         "max_file_bytes": MAX_FILE_BYTES,
         "strict_validation": settings.strict_validation,
+        "tts_engine": settings.tts_engine,
     }
+
+
+class SpeakRequest(BaseModel):
+    text: str = Field(min_length=1, max_length=MAX_TTS_CHARS)
+
+
+@app.post("/api/tts")
+async def tts(body: SpeakRequest, request: Request) -> Response:
+    """Speak an assistant reply with Piper. Returns audio/wav. Text is not logged."""
+    origin = request.headers.get("origin")
+    if origin and origin not in settings.allowed_origins:
+        raise HTTPException(403, "origin not allowed")
+    if settings.tts_engine != "piper":
+        raise HTTPException(503, "Piper is turned off (TTS_ENGINE=browser)")
+    try:
+        wav = await app.state.providers.piper().synthesize(body.text)
+    except ProviderError as e:
+        raise HTTPException(503, str(e)) from e
+    return Response(wav, media_type="audio/wav", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/options/{kind}")
@@ -138,9 +185,15 @@ async def voice(ws: WebSocket) -> None:
     if origin and origin not in settings.allowed_origins:
         await ws.close(code=1008)
         return
+    if app.state.sessions >= settings.max_sessions:
+        await ws.close(code=1013)  # try again later
+        return
     await ws.accept()
-    bridge = VoiceBridge(ws, settings, catalog())
-    await bridge.run()
+    app.state.sessions += 1
+    try:
+        await VoiceSession(ws, settings, catalog(), app.state.providers).run()
+    finally:
+        app.state.sessions -= 1
     try:
         await ws.close()
     except RuntimeError:

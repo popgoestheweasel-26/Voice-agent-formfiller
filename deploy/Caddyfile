@@ -1,0 +1,33 @@
+# Caddy: automatic HTTPS (Let's Encrypt), serves the built frontend, proxies API + WebSocket.
+# Install: sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
+assistant.example.com {
+	encode zstd gzip
+
+	# Temporary access control until the app has its own login (see docs/DEPLOYMENT.md, step 10).
+	# Create a hash with:  caddy hash-password
+	# basic_auth {
+	# 	teamuser $2a$14$REPLACE_WITH_HASH
+	# }
+
+	handle /api/* {
+		request_body {
+			max_size 130MB # 5 files x 25 MB + form
+		}
+		reverse_proxy 127.0.0.1:8000
+	}
+	handle /ws/* {
+		reverse_proxy 127.0.0.1:8000
+	}
+	handle {
+		root * /opt/activity-assistant/frontend/dist
+		try_files {path} /index.html
+		file_server
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		Permissions-Policy "microphone=(self), camera=(), geolocation=()"
+	}
+}

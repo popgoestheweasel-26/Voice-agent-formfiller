@@ -123,6 +123,11 @@ class Catalog:
                 s = 1.0
             else:
                 s = max(score_text(query, m) for m in o.match_strings())
+                # Words from the description ("CFO, XYZ Finance") help tell same-named
+                # options apart, but alone they never make a confident match: saying only
+                # "XYZ Finance" must not silently select Michael Brown. Ask instead.
+                if s >= STRONG and not _names_said(query, o):
+                    s = STRONG - 0.01
             if s >= MIN_SCORE:
                 scored.append(Scored(o, s))
         scored.sort(key=lambda x: (-x.score, x.option.label))
@@ -131,6 +136,16 @@ class Catalog:
     def resolve(self, kind: str, query: str) -> Resolution:
         scored = self.search(kind, query)
         return resolve_scored(scored)
+
+
+def _names_said(query: str, o) -> bool:  # noqa: ANN001
+    """True if the query contains the option's own name (label or an alias), fuzzily."""
+    said = core_tokens(query)
+    for name in [o.label, *o.aliases]:
+        toks = core_tokens(name)
+        if toks and all(any(t == w or SequenceMatcher(None, t, w).ratio() >= 0.8 for w in said) for t in toks):
+            return True
+    return False
 
 
 def resolve_scored(scored: list[Scored]) -> Resolution:
@@ -161,3 +176,87 @@ def match_selected(selected: list[Option], query: str) -> Option | None:
         if s > best[0]:
             best = (s, o)
     return best[1] if best[0] >= 0.6 else None
+
+
+def resolve_named(catalog: Catalog, kind: str, name: str, qualifier: str | None = None) -> Resolution:
+    """Resolve a name, using the user's qualifier ("from ABC Technologies", "in Mumbai")
+    to pick between same-named options. The name itself must still match strongly."""
+    base = catalog.resolve(kind, name)
+    if not qualifier or base.status == "not_found":
+        return base
+    if base.status == "matched":
+        return base
+    combined = catalog.resolve(kind, f"{name} {qualifier}")
+    if combined.status == "matched" and combined.option and score_text(name, combined.option.label) >= STRONG:
+        return combined
+    picked = pick_by_words(qualifier, [c.option for c in base.candidates])
+    if picked is not None:
+        return Resolution("matched", picked, base.candidates)  # type: ignore[arg-type]
+    return base
+
+
+_ORDINALS = {
+    "first": 0, "1st": 0, "one": 0, "second": 1, "2nd": 1, "two": 1, "third": 2, "3rd": 2,
+    "three": 2, "fourth": 3, "4th": 3, "four": 3, "fifth": 4, "5th": 4, "five": 4,
+}
+
+
+def _option_tokens(o) -> set[str]:  # noqa: ANN001 - CatalogOption or Option
+    return set(core_tokens(f"{o.label} {o.sublabel or ''}"))
+
+
+def pick_by_words(answer: str, options: list) -> object | None:  # noqa: ANN001
+    """The single option whose distinguishing words appear in the answer, else None.
+    Words shared by every option (e.g. the common name) do not count."""
+    if not options:
+        return None
+    sets = [_option_tokens(o) for o in options]
+    common = set.intersection(*sets) if sets else set()
+    said = set(core_tokens(answer))
+    scored = []
+    for o, toks in zip(options, sets):
+        distinct = toks - common
+        hits = {t for t in said if any(t == d or (len(t) > 3 and SequenceMatcher(None, t, d).ratio() >= 0.85) for d in distinct)}
+        scored.append((len(hits), o))
+    best = max(s for s, _ in scored)
+    winners = [o for s, o in scored if s == best]
+    return winners[0] if best > 0 and len(winners) == 1 else None
+
+
+def pick_candidate(answer: str, options: list) -> object | None:  # noqa: ANN001
+    """Resolve a clarification answer: an ordinal ("the second one") or distinguishing words
+    ("the one from Mumbai"). Returns None unless exactly one option is meant."""
+    toks = normalize(answer).split()
+    ords = {_ORDINALS[t] for t in toks if t in _ORDINALS and t not in ("one",)}
+    if "last" in toks:
+        ords.add(len(options) - 1)
+    if len(ords) == 1:
+        i = ords.pop()
+        if 0 <= i < len(options):
+            return options[i]
+    return pick_by_words(answer, options)
+
+
+_COMMON = {"report", "update", "review", "weekly", "monthly", "research", "strategy", "outlook", "sector", "group"}
+
+
+def scan_mentions(catalog: Catalog, kind: str, text: str) -> list[CatalogOption]:
+    """Options whose full name or alias the user said word-for-word (rule-based, no LLM).
+    Single-word names count only if distinctive (5+ letters, not a common word)."""
+    said = core_tokens(text)
+    found: list[tuple[int, CatalogOption]] = []
+    for o in catalog._by_kind.get(kind, []):  # noqa: SLF001
+        for phrase in [o.label, *o.aliases]:
+            toks = core_tokens(phrase)
+            if not toks or (len(toks) == 1 and (len(toks[0]) < 5 or toks[0] in _COMMON)):
+                continue
+            n = len(toks)
+            if any(said[i:i + n] == toks for i in range(len(said) - n + 1)):
+                found.append((n, o))
+                break
+    found.sort(key=lambda x: -x[0])
+    out: list[CatalogOption] = []
+    for _, o in found:
+        if o not in out:
+            out.append(o)
+    return out

@@ -84,6 +84,14 @@ export interface Meta {
   max_file_bytes: number;
   /** false: the form accepts any input (free-text options, any format, nothing required). */
   strict_validation: boolean;
+  tts_engine: "piper" | "browser";
+}
+
+export interface ProviderHealth {
+  ready: boolean;
+  speech: { provider: string; ok: boolean; detail: string; model?: string; device?: string };
+  llm: { provider: string; ok: boolean; detail: string; model?: string; base_url?: string };
+  tts: { provider: string; ok: boolean; detail: string; model?: string };
 }
 
 export interface Problem {

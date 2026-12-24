@@ -1,0 +1,172 @@
+"""REST endpoints and the voice WebSocket protocol, with fake providers."""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app.providers.base import Health, ProviderError
+from tests.conftest import FakeLLM, blank
+
+
+class FakeSpeech:
+    name = "fake-speech"
+    local = True
+    model_name = "fake"
+
+    async def transcribe(self, pcm16: bytes, sample_rate: int = 16000) -> str:
+        return "I had a call with ABC Capital"
+
+    async def health(self) -> Health:
+        return Health(True, "ready")
+
+
+class FakePiper:
+    name = "piper"
+    local = True
+
+    def __init__(self, fail: bool = False):
+        self.fail = fail
+        self.spoken: list[str] = []
+
+    async def synthesize(self, text: str) -> bytes:
+        if self.fail:
+            raise ProviderError("Piper voice 'x' is not downloaded.")
+        self.spoken.append(text)
+        return b"RIFF....WAVEfmt "
+
+
+class FakeProviders:
+    def __init__(self, llm, piper=None):  # noqa: ANN001
+        self.llm = llm
+        self._piper = piper or FakePiper()
+
+    def pipeline(self):
+        return FakeSpeech(), self.llm
+
+    def piper(self):
+        return self._piper
+
+    async def health(self):
+        return {"ready": True}
+
+
+@pytest.fixture
+def strict(monkeypatch):
+    monkeypatch.setenv("STRICT_VALIDATION", "true")
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "t.db"))
+    monkeypatch.setenv("UPLOAD_DIR", str(tmp_path / "up"))
+    from app import config
+    config.get_settings.cache_clear()
+    import importlib
+    import app.main as main
+    importlib.reload(main)
+    with TestClient(main.app) as c:
+        c.app_module = main
+        yield c
+    config.get_settings.cache_clear()
+
+
+def test_meta_and_health(client):
+    meta = client.get("/api/meta").json()
+    assert meta["strict_validation"] is False and meta["tts_engine"] == "piper"   # no input restrictions by default
+    assert not {"default_ai_mode", "online_available"} & set(meta)   # no online mode any more
+    h = client.get("/api/providers/health").json()
+    assert {"ready", "speech", "llm", "tts"} <= set(h)
+    assert (h["speech"]["provider"], h["llm"]["provider"], h["tts"]["provider"]) == ("whisper-local", "ollama", "piper")
+
+
+def test_tts_returns_wav_from_piper(client):
+    piper = FakePiper()
+    client.app.state.providers = FakeProviders(FakeLLM(), piper)
+    r = client.post("/api/tts", json={"text": "Which one did you mean?"}, headers={"origin": "http://localhost:5173"})
+    assert r.status_code == 200 and r.headers["content-type"] == "audio/wav"
+    assert r.content.startswith(b"RIFF") and piper.spoken == ["Which one did you mean?"]
+
+
+def test_tts_validates_input_and_origin(client):
+    client.app.state.providers = FakeProviders(FakeLLM())
+    assert client.post("/api/tts", json={"text": ""}).status_code == 422
+    assert client.post("/api/tts", json={"text": "x" * 1001}).status_code == 422
+    assert client.post("/api/tts", json={"text": "hi", "extra": 1}).status_code in (200, 422)
+    assert client.post("/api/tts", json={"text": "hi"}, headers={"origin": "http://evil.example"}).status_code == 403
+
+
+def test_tts_failure_is_reported_not_rerouted(client):
+    client.app.state.providers = FakeProviders(FakeLLM(), FakePiper(fail=True))
+    r = client.post("/api/tts", json={"text": "hello"})
+    assert r.status_code == 503 and "not downloaded" in r.json()["detail"]
+
+
+def test_save_accepts_any_input_by_default(client):
+    anything = {"fund_client": {"id": "free:someone-new", "label": "Someone New"}, "activity_format": "Lunch",
+                "companies": [{"id": "free:acme", "label": "Acme"}], "date": "2026-12-24", "time": "15:00"}
+    assert client.post("/api/activities", data={"activity": json.dumps(anything)}).status_code == 200
+    bare = {"date": "2026-12-24", "time": "15:00"}   # required fields may be left empty
+    assert client.post("/api/activities", data={"activity": json.dumps(bare)}).status_code == 200
+
+
+def test_save_rejects_unknown_options_in_strict_mode(strict, client):
+    bad = {"fund_client": {"id": "free:x", "label": "Invented"}, "activity_format": "Call",
+           "date": "2026-12-24", "time": "15:00"}
+    r = client.post("/api/activities", data={"activity": json.dumps(bad)})
+    assert r.status_code == 422
+    good = {**bad, "fund_client": {"id": "cli-001", "label": "ABC Capital"}}
+    assert client.post("/api/activities", data={"activity": json.dumps(good)}).status_code == 200
+
+
+def test_websocket_rejects_foreign_origin(client):
+    with pytest.raises(Exception):
+        with client.websocket_connect("/ws/voice", headers={"origin": "https://evil.example"}) as ws:
+            ws.receive_text()
+
+
+def _drain_until(ws, kind):  # noqa: ANN001
+    seen = []
+    while True:
+        msg = ws.receive_json()
+        seen.append(msg)
+        if msg["type"] == kind:
+            return msg, seen
+
+
+def test_websocket_text_turn_fills_form(client):
+    client.app.state.providers = FakeProviders(FakeLLM(blank(fund_client={"name": "ABC Capital", "qualifier": None})))
+    with client.websocket_connect("/ws/voice") as ws:
+        ws.send_text(json.dumps({"type": "hello", "form_state": {}, "today": "2026-12-24"}))
+        ready, _ = _drain_until(ws, "ready")
+        assert ready["local"] is True and ready["llm"]["ok"] is True
+        _drain_until(ws, "assistant")  # greeting
+        ws.send_text(json.dumps({"type": "text", "text": "I had a call with ABC Capital"}))
+        patch_msg, seen = _drain_until(ws, "apply_patch")
+        assert patch_msg["patch"]["fund_client"]["id"] == "cli-001"
+        assert any(m.get("state") == "processing" for m in seen)
+        state = {"fund_client": patch_msg["patch"]["fund_client"], "date": "2026-12-24", "time": "15:00",
+                 "activity_format": "Call", "sources": {"fund_client": "voice"}}
+        ws.send_text(json.dumps({"type": "patch_result", "request_id": patch_msg["request_id"],
+                                 "result": {"applied_keys": ["fund_client"]}, "state": state}))
+        reply, _ = _drain_until(ws, "assistant")
+        assert "ABC Capital" in reply["text"]
+
+
+def test_websocket_audio_goes_through_vad_and_speech(client):
+    import numpy as np
+    from tests.test_speech import load, silence
+
+    client.app.state.providers = FakeProviders(FakeLLM(blank()))
+    audio = np.concatenate([silence(0.6), load("clear.wav"), silence(1.2)]).tobytes()
+    with client.websocket_connect("/ws/voice") as ws:
+        ws.send_text(json.dumps({"type": "hello", "form_state": {}, "today": "2026-12-24"}))
+        _drain_until(ws, "assistant")
+        for i in range(0, len(audio), 1280):
+            ws.send_bytes(audio[i:i + 1280])
+        t, seen = _drain_until(ws, "user_transcript")
+        assert t["text"] == "I had a call with ABC Capital" and t["source"] == "speech"
+        states = [m["state"] for m in seen if m["type"] == "state"]
+        assert "hearing" in states and "transcribing" in states

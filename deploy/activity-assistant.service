@@ -1,0 +1,28 @@
+# systemd unit for the backend. Install: sudo cp deploy/activity-assistant.service /etc/systemd/system/
+[Unit]
+Description=Activity Voice Assistant backend (Whisper + Ollama + Piper)
+After=network-online.target ollama.service
+Wants=ollama.service
+
+[Service]
+User=activity
+Group=activity
+WorkingDirectory=/opt/activity-assistant/backend
+# CUDA libraries for faster-whisper (written by the setup step in docs/DEPLOYMENT.md)
+EnvironmentFile=-/etc/activity-assistant/cuda.env
+# Models are read from disk only; nothing is downloaded or checked online at runtime.
+Environment=HF_HOME=/opt/activity-assistant/backend/models/.hf
+Environment=HF_HUB_OFFLINE=1
+# One worker on purpose: the models live in this process's memory (and GPU memory).
+ExecStart=/opt/activity-assistant/backend/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=always
+RestartSec=5
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/activity-assistant /opt/activity-assistant/backend/models
+
+[Install]
+WantedBy=multi-user.target

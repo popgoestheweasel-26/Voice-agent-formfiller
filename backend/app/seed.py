@@ -21,11 +21,14 @@ SEED_OPTIONS: list[tuple[str, str, str, str | None, list[str]]] = [
     ("cli-008", "clients", "Sarah Chen", "CEO, Contoso Ltd", []),
     ("cli-009", "clients", "Priya Patel", "Analyst, Bluewater Asset Management", []),
     ("cli-010", "clients", "Michael Brown", "CFO, XYZ Finance", ["Mike Brown"]),
+    ("cli-011", "clients", "Rahul Sharma", "Director, ABC Technologies, Mumbai", []),
+    ("cli-012", "clients", "Rahul Sharma", "VP Finance, Sunrise Capital, Delhi", []),
     # Deals
     ("deal-001", "deals", "Contoso Ltd - Series C Placement", "Open", []),
     ("deal-002", "deals", "Northwind Holdings - IPO 2027", "Open", ["Northwind IPO"]),
     ("deal-003", "deals", "XYZ Finance - Senior Bond Issue", "Open", ["XYZ bond"]),
     ("deal-004", "deals", "ABC Capital - Block Trade", "Closed", []),
+    ("deal-005", "deals", "ABC Technologies - Enterprise Software Deal", "Open", ["Enterprise Software Deal", "Enterprise Software"]),
     # Companies
     ("co-001", "companies", "ABC Capital", "Asset Manager", []),
     ("co-002", "companies", "XYZ Finance", "Financial Services", []),
@@ -37,6 +40,8 @@ SEED_OPTIONS: list[tuple[str, str, str, str | None, list[str]]] = [
     ("co-008", "companies", "Microsoft Corp", "Technology", ["Microsoft"]),
     ("co-009", "companies", "HSBC Holdings plc", "Banks", ["HSBC"]),
     ("co-010", "companies", "Barclays plc", "Banks", ["Barclays"]),
+    ("co-011", "companies", "ABC Technologies", "Technology", ["ABC Tech"]),
+    ("co-012", "companies", "Sunrise Capital", "Asset Manager", []),
     # Research
     ("res-001", "research", "Global Equity Research - 2027 Outlook", "Published 2026-12-15", []),
     ("res-002", "research", "Equity Research - European Banks Update", "Published 2026-11-28", []),
