@@ -112,6 +112,11 @@ class Segmenter:
             return [("discarded", b"")]
         return [("utterance", utt)]
 
+    def reset(self) -> None:
+        """Forget any partial utterance; keep the learned noise floor."""
+        self._pending, self._pre, self._utt = b"", [], []
+        self._in_speech, self._speech_run, self._silence_run, self._speech_frames = False, 0, 0, 0
+
     def flush(self) -> list[tuple[str, bytes]]:
         """End the current utterance now (pause / push-to-talk release)."""
         if self._in_speech:

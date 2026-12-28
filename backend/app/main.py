@@ -1,4 +1,5 @@
-"""FastAPI entry point: option search, provider health, activity save, speech output, voice WebSocket."""
+"""FastAPI entry point: option search, provider health, activity save, speech output, voice WebSocket,
+and the separate meeting recorder (app/meetings)."""
 
 from __future__ import annotations
 
@@ -18,6 +19,9 @@ from .db import Database
 from .form_spec import ACTIVITY_FORMATS, FIELD_LABELS, MAX_FILE_BYTES, MAX_FILES, OPTION_KINDS, REQUIRED_FIELDS
 from .providers.base import ProviderError
 from .providers.piper_tts import MAX_TTS_CHARS
+from .meetings.api import router as meetings_router
+from .meetings.recorder import finish_leftover_audio
+from .meetings.store import MeetingStore
 from .providers.registry import Providers
 from .voice_ws import VoiceSession
 from .notes import sanitize_notes
@@ -36,6 +40,14 @@ async def lifespan(app: FastAPI):
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     app.state.providers = Providers(settings)
     app.state.sessions = 0
+    # Meeting recorder: its own database file and audio folder.
+    app.state.settings = settings
+    app.state.meetings = MeetingStore(settings.meetings_database_path, settings.meetings_dir)
+    app.state.meetings.mark_interrupted()
+    finish_leftover_audio(app.state.meetings)
+    app.state.live_meetings = {}
+    app.state.meeting_jobs = {}
+    app.state.summary_tasks = set()
     if settings.whisper_preload:
         # Load Whisper once, in the background, so the first utterance is not slow.
         async def preload() -> None:
@@ -52,6 +64,10 @@ async def lifespan(app: FastAPI):
                 logging.getLogger("piper").warning("piper preload failed: %s", e)
         app.state.preload_piper = asyncio.create_task(preload_piper())
     yield
+    # Server stopping mid-meeting: keep the audio file intact. At the next start the meeting is
+    # marked "interrupted" with its transcript, the audio becomes a WAV, and it can be summarised.
+    for m in list(app.state.live_meetings.values()):
+        m.close_audio()
 
 
 app = FastAPI(title="Activity Voice Assistant", lifespan=lifespan)
@@ -63,13 +79,17 @@ app.add_middleware(
 )
 
 
+app.include_router(meetings_router)
+
+
 def catalog() -> Catalog:
     return app.state.catalog
 
 
 @app.get("/api/health")
 def health() -> dict:
-    return {"ok": True}
+    # meetings_recording: check it is 0 before restarting the service (a restart ends them).
+    return {"ok": True, "meetings_recording": len(getattr(app.state, "live_meetings", {}))}
 
 
 @app.get("/api/providers/health")
@@ -88,6 +108,9 @@ def meta() -> dict:
         "max_file_bytes": MAX_FILE_BYTES,
         "strict_validation": settings.strict_validation,
         "tts_engine": settings.tts_engine,
+        "barge_in": settings.barge_in_sensitivity,
+        "meeting": {"reminder_s": settings.meeting_reminder_s, "max_s": settings.meeting_max_s,
+                    "resume_s": settings.meeting_resume_s, "keep_audio": settings.meeting_keep_audio},
     }
 
 

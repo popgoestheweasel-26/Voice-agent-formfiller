@@ -10,8 +10,8 @@ import { submitActivity } from "../lib/submit";
 import { nowDefaults, toSnapshot, useFormStore } from "../state/formStore";
 import { useUiStore } from "../state/uiStore";
 import type { FieldKey, FieldPatch } from "../types";
-import { BargeInDetector } from "./bargeIn";
-import { onTtsEngine, resetTts, speak, stopSpeaking, type TtsEngine } from "./tts";
+import { BargeInDetector, SENSITIVITIES, type Sensitivity } from "./bargeIn";
+import { onTtsEngine, playbackPosition, playbackReferenceDb, resetTts, speak, stopSpeaking, type TtsEngine } from "./tts";
 
 export type Mode = "continuous" | "guided";
 export type ConnStatus = "idle" | "connecting" | "ready" | "error";
@@ -35,6 +35,8 @@ export interface ActiveProviders {
 }
 
 interface VoiceState {
+  /** How easily talking over the assistant interrupts it. */
+  bargeIn: Sensitivity;
   status: ConnStatus;
   phase: Phase;
   providers: ActiveProviders | null;
@@ -53,6 +55,8 @@ interface VoiceState {
   panelOpen: boolean;
 }
 
+const SENSITIVITY_KEY = "voice.bargeIn"; // this browser's own choice, if any
+
 export const useVoice = create<VoiceState>(() => ({
   status: "idle",
   phase: "listening",
@@ -70,6 +74,7 @@ export const useVoice = create<VoiceState>(() => ({
   error: null,
   micError: null,
   panelOpen: false,
+  bargeIn: storedSensitivity() ?? "normal",
 }));
 
 export function activityOf(s: VoiceState): Activity {
@@ -90,6 +95,21 @@ let manualTimer: ReturnType<typeof setTimeout> | null = null;
 // clearly talks over it, in which case speech stops and the held audio is sent.
 let heldWhileSpeaking: ArrayBuffer[] = [];
 let bargeIn = new BargeInDetector();
+// Listening pauses while the assistant fills the form: nothing is sent while the server is
+// working on a turn, while the reply is being prepared and spoken (held for barge-in only),
+// and for a short echo tail afterwards.
+export const BUSY_PHASES: Phase[] = ["transcribing", "processing", "updating_fields", "saving"];
+// After the reply ends, ignore the mic this long: Bluetooth headsets play audio up to ~0.3 s
+// late, and the room echoes on a little.
+const ECHO_TAIL_MS = 600;
+const HOLD_CHUNKS = 25; // ~1 s of audio held while the assistant speaks
+const REPLY_START_TIMEOUT_MS = 8000;
+let replyPendingSince: number | null = null; // reply received, speech not started yet
+let echoGuardUntil = 0;
+
+export function isListeningPaused(s: Pick<VoiceState, "phase">): boolean {
+  return BUSY_PHASES.includes(s.phase);
+}
 
 function send(msg: object): void {
   if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
@@ -102,10 +122,13 @@ function addLine(role: Line["role"], text: string, kind?: string): void {
 function sayAloud(text: string): void {
   const s = useVoice.getState();
   if (!s.ttsOn) return;
+  replyPendingSince = performance.now();
   speak(
     text,
-    () => useVoice.setState({ speaking: true }),
+    () => { replyPendingSince = null; useVoice.setState({ speaking: true }); },
     () => {
+      replyPendingSince = null;
+      echoGuardUntil = performance.now() + ECHO_TAIL_MS;
       useVoice.setState({ speaking: false });
       heldWhileSpeaking = [];
     },
@@ -204,21 +227,35 @@ function onMicChunk(pcm: ArrayBuffer, level: number): void {
   const s = useVoice.getState();
   useVoice.setState({ micLevel: level });
   if (s.paused || ws?.readyState !== WebSocket.OPEN) return;
-  const interrupt = bargeIn.observe(level, s.speaking);
-  if (s.speaking) {
-    // Hold the last ~0.6 s so the start of the user's words is not lost when they interrupt.
-    heldWhileSpeaking = [...heldWhileSpeaking.slice(-15), pcm];
+  const now = performance.now();
+  if (replyPendingSince !== null && now - replyPendingSince > REPLY_START_TIMEOUT_MS) replyPendingSince = null;
+  const replying = s.speaking || replyPendingSince !== null;
+  if (!replying && (isListeningPaused(s) || now < echoGuardUntil)) {
+    bargeIn.observe(level, "silent");
+    return; // filling the form: listening is paused
+  }
+  if (replying) {
+    const interrupt = s.speaking
+      ? bargeIn.observe(level, "playing", playbackReferenceDb())
+      : bargeIn.observe(level, "preparing"); // nothing audible yet: no echo
+    // Held, not sent: only if the user talks over the reply is the start of their words sent.
+    heldWhileSpeaking = [...heldWhileSpeaking.slice(-(HOLD_CHUNKS - 1)), pcm];
     if (interrupt) {
+      const at = playbackPosition(); // read before playback stops
       interruptAssistant();
-      for (const b of heldWhileSpeaking) ws.send(b);
+      // Lets the server discard the utterance if it was only the reply's own echo.
+      send({ type: "barge_in", ...(at ?? {}) });
+      for (const b of heldWhileSpeaking.slice(-bargeIn.onsetChunks)) ws.send(b);
       heldWhileSpeaking = [];
     }
     return;
   }
+  bargeIn.observe(level, "silent");
   ws.send(pcm);
 }
 
 export function interruptAssistant(): void {
+  replyPendingSince = null;
   stopSpeaking();
   useVoice.setState({ speaking: false });
 }
@@ -289,7 +326,7 @@ function micErrorMessage(e: unknown): string {
 export async function startMic(): Promise<void> {
   await mic?.stop();
   mic = null;
-  bargeIn = new BargeInDetector();
+  bargeIn = new BargeInDetector(useVoice.getState().bargeIn);
   const capture = new MicCapture(onMicChunk);
   try {
     await capture.start();
@@ -329,6 +366,28 @@ export function togglePause(): void {
   const paused = !useVoice.getState().paused;
   useVoice.setState({ paused });
   if (paused) send({ type: "flush" });
+}
+
+function storedSensitivity(): Sensitivity | null {
+  try {
+    const v = localStorage.getItem(SENSITIVITY_KEY);
+    return SENSITIVITIES.includes(v as Sensitivity) ? (v as Sensitivity) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The server's default (BARGE_IN_SENSITIVITY), unless this browser has its own choice. */
+export function configureBargeIn(serverDefault: string | undefined): void {
+  if (storedSensitivity() || !SENSITIVITIES.includes(serverDefault as Sensitivity)) return;
+  useVoice.setState({ bargeIn: serverDefault as Sensitivity });
+  bargeIn.setSensitivity(serverDefault as Sensitivity);
+}
+
+export function setBargeInSensitivity(level: Sensitivity): void {
+  try { localStorage.setItem(SENSITIVITY_KEY, level); } catch { /* private mode */ }
+  useVoice.setState({ bargeIn: level });
+  bargeIn.setSensitivity(level);
 }
 
 export function toggleTts(): void {
@@ -379,4 +438,9 @@ useFormStore.subscribe((state, prev) => {
 /** Test hook: route outgoing messages to a fake socket. */
 export function __setSocketForTests(fake: WebSocket | null): void {
   ws = fake;
+  replyPendingSince = null;
+  echoGuardUntil = 0;
 }
+
+/** Test hook: feed one microphone chunk as the AudioWorklet would. */
+export const __micChunkForTests = onMicChunk;

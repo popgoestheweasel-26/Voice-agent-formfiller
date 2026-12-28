@@ -1,5 +1,5 @@
 // AudioWorklet: converts microphone audio (context rate, usually 48 kHz) into
-// 16 kHz mono 16-bit PCM in ~40 ms chunks, the input format the Gemini Live API expects.
+// 16 kHz mono 16-bit PCM in ~40 ms chunks, the format the backend's VAD and Whisper expect.
 const TARGET_RATE = 16000;
 const CHUNK_SAMPLES = 640; // 40 ms at 16 kHz
 

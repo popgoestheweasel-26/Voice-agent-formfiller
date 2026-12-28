@@ -6,6 +6,10 @@ Fill in the **Activity** form by speaking or typing. Example:
 
 The assistant fills in the client, deal, date, time, topic and format. It asks when a name matches more than one record, opens a review, and saves only after you say "yes, save it" (or click **Confirm & Save**). The form also works fully by hand when no AI service is running.
 
+While it fills the form, the assistant stops listening (the panel shows "mic paused"), so further talk, other voices or its own echo don't start another turn. It listens again once it has replied. You can still talk over a reply to interrupt it; how easily is set by `BARGE_IN_SENSITIVITY` and the **Interrupt** menu in the panel (see Configuration).
+
+**Meeting notes** (second tab, completely separate from the form) records a meeting, transcribes it live, and writes a summary that is checked against the transcript: overview, key points by topic, decisions, action items (task, owner, deadline, status), open questions and notes. Every 15 minutes it beeps and asks "Would you like to continue recording?". Recording never stops for the question. See [Meeting notes](#meeting-notes).
+
 | Step | Runs on this computer | Cost |
 |---|---|---|
 | Hearing (speech-to-text) | faster-whisper (`small`; `large-v3-turbo` on a GPU server) | Free |
@@ -45,12 +49,19 @@ backend/
     validation.py, notes.py, schemas.py, db.py, seed.py
   scripts/eval_llm.py    Benchmark Ollama models on 8 extraction cases
   models/                Whisper models + models/piper/ voices (downloaded, git-ignored)
-  tests/                 154 pytest tests (+ fixtures/*.wav)
+    meetings/            Meeting notes, separate from the form:
+      recorder.py        /ws/meeting session: resumable recording, pause-based windows, 15-min reminders
+      summarize.py       One structured Ollama call per part (cached, done during the meeting), merge
+      verify.py          Checks every summary statement against the transcript; removes unsupported ones
+      store.py           Its own SQLite file (data/meetings.db) and audio folder (data/meetings/)
+      api.py             /api/meetings REST endpoints + /ws/meeting
+  tests/                 220 pytest tests (+ fixtures/*.wav)
 frontend/
   src/
     voice/voiceSession.ts  WebSocket client, mic streaming, half-duplex + barge-in
     voice/tts.ts           Plays Piper audio; falls back to an on-device browser voice
-    components/            ActivityForm, Combobox, ReviewDialog, VoiceAssistant, ProviderBar
+    meeting/               Meeting recorder client (beep, reminder, wake lock), formatting, API
+    components/            ActivityForm, Combobox, ReviewDialog, VoiceAssistant, ProviderBar, MeetingNotes
     state/formStore.ts     Form state = single source of truth (sources: AI / manual / default)
   public/worklets/pcm-recorder.js   16 kHz PCM capture
 docs/TESTING.md          Manual test script
@@ -169,9 +180,25 @@ The assistant still never invents values. When a name matches two real records, 
 
 | Model | Download | Time for a 6 s sentence (this laptop's CPU)* | Test recordings, clean / with noise | Use |
 |---|---|---|---|---|
-| base | 142 MB | 2.4 s | all correct / misheard "ABC Capital" as "ABC Capitol" | Fastest |
+| base | 142 MB | 2.4 s | all correct / misheard "ABC Capital" as "ABC Capitol" | Superseded by base.en |
+| **base.en** | 142 MB | 0.8 s | with name hints, as accurate as `small` without them on the 18-clip test | Fastest; English only; weaker with strong accents |
 | **small** (default) | 466 MB | 3.8 s | all correct / all correct | Best on a laptop or CPU server |
 | **large-v3-turbo** | 1.6 GB | 11.6 s (≈0.5 s on a GPU, estimate) | all correct / all correct | Best on a GPU server; strongest with accents |
+
+**Name hints** (`WHISPER_NAME_HINTS=true`, default): Whisper is told the client and company names from the catalog, so unusual names are spelled right ("Fabrikam" instead of "Faber-Cam", "Granite Peak" instead of "Grait Peak"). This costs no time and raised `small` from 79 to 83 of 84 key words on an 18-clip test (9 form sentences, clean and with office noise). On a noise-only clip, no names were invented. With very large catalogs only the first ~700 characters of names fit.
+
+**Fastest setup on a CPU laptop:** `WHISPER_MODEL=base.en` and `OLLAMA_MODEL=qwen2.5:1.5b`. Fields fill about 7 s after you stop talking, instead of about 14 s with `small` + `qwen2.5:3b`. The cost is some accuracy: 7/8 on the benchmark, and weaker on strong accents. On this laptop the wait is mostly the language model writing its answer (about 90 tokens at 10 tokens/s for 3b, 20 for 1.5b). Shorter field names, more CPU threads and an optional-field schema were tried and didn't help. Two checks catch the small model's typical slips. A deal is kept only if one is named ("deal", "IPO", "placement"…) or it matches a real deal, so the topic isn't copied into the deal field. Notes that merely repeat the whole sentence are dropped when its details already went into their own fields. A GPU server brings the whole turn to about 2 s (estimate).
+
+**Interrupting** (`BARGE_IN_SENSITIVITY`, default `normal`). The microphone also hears the assistant's own voice from the speakers. To tell that apart from the user, the browser compares the microphone with the loudness of the exact part of the reply that is playing, and learns how much of the speaker reaches the mic on that device. The learning uses only moments when nobody is talking. Only a voice clearly louder than that echo interrupts. Nothing interrupts while the reply is still being prepared, before any sound plays. As a second check, if what was heard after an interruption just repeats the words that were playing, the server ignores it and keeps listening.
+
+| Setting | Interrupts when | Use for |
+|---|---|---|
+| `off` | never (the mic waits until the reply ends) | very noisy rooms, speakerphones |
+| `low` | the user speaks clearly louder than the reply | loud speakers, shared offices |
+| `normal` | normal speaking volume, within about 0.3 s | laptops and phones (default) |
+| `high` | quieter speech | headsets |
+
+Each user can change it with the **Interrupt** menu in the voice panel. Their choice is kept in that browser and wins over the server default.
 
 \* int8 on an i7-7700T. The test recordings are synthetic, clear US-English speech; real accents and phone mics benefit more from the larger models. With an NVIDIA GPU, set `WHISPER_DEVICE=cuda` and `WHISPER_COMPUTE_TYPE=float16`. Set `WHISPER_LANGUAGE=auto` for non-English speech.
 
@@ -196,6 +223,33 @@ python -m app.download_models --voice en_GB-alan-medium    # then set PIPER_VOIC
 
 - `PIPER_LENGTH_SCALE` sets the speed: 0.85 is faster, 1.2 is slower.
 - `TTS_ENGINE=browser` skips Piper and uses the browser's built-in on-device voice instead.
+
+## Meeting notes
+
+Open the **Meeting notes** tab, optionally type a title, and press **Start recording**. Lines appear in the live transcript a few seconds after people pause. Press **End meeting & summarise** when you're done. The meeting page has two tabs:
+- **Summary (AI):** sections A–F. You can edit it, copy it, or download it as Markdown.
+- **Transcript (raw):** exactly as heard, never paraphrased. Downloads as .txt, and the audio as .wav.
+
+| | |
+|---|---|
+| Reminders | Every `MEETING_REMINDER_MINUTES` (15): at 15, 30, 45, 60 min and so on. It beeps and shows "15 minutes have passed. Would you like to continue recording?" with **Continue recording** and **End meeting & summarise**. Saying "continue recording" also works. Nothing is spoken, so nothing extra is recorded. With no answer, it keeps recording. The timer runs on the server, so a slow or sleeping browser tab can't make it drift. `MEETING_MAX_MINUTES` (480) only stops a recording that was forgotten. |
+| Nothing is lost | Each line is saved as soon as it is transcribed. If the connection drops, the browser keeps recording and holds up to 3 minutes of audio. On reconnect, it sends exactly what the server missed: no gaps, no doubled lines. A reloaded page offers **Resume recording** within `MEETING_RESUME_SECONDS` (180). A browser that never comes back still gets its summary. If the server itself stops, the meeting is marked "Interrupted" with everything up to that point; press **Summarise**. |
+| Transcript | The same Whisper model as the form, with no second copy in memory. Audio is cut at natural pauses into 10–28 s windows, so sentences are rarely split. Passages Whisper could not make out are marked `[unclear]` and are never guessed. |
+| Summary | The same Ollama model and context size as the form, so there is no second model or reload. A short meeting takes one call. A long one is split into parts. Each part is summarised while the meeting is still going, so ending it only waits for the last part and one small overview call. A failed summary can be retried and is never shown as finished. |
+| Grounding | Every statement is checked against the transcript before it is shown. Content that is not supported is removed, along with numbers and names that were never said. A suggestion without agreement is listed as a proposal, not a decision. An owner is kept only when a line about that task names them, and a deadline only when it was said. Otherwise "Not specified" is shown. Each item links to its transcript lines, and **Show details** lists what the check removed. |
+| Privacy | Everything stays on this computer: `data/meetings.db` and `data/meetings/*.wav`, separate from the Activity database. Set `MEETING_KEEP_AUDIO=false` to keep text only. **Delete** removes the transcript, summary and audio. |
+| Microphone | Starting a meeting stops the form assistant, so only one of them uses the mic. The screen is kept on while recording (on browsers that allow it). |
+
+**Measured on this laptop** (Intel i7-7700T, 4 cores, no GPU; `base.en` + `qwen2.5:1.5b`):
+
+| | Before | Now |
+|---|---|---|
+| Wait for the summary after a 1-hour meeting (synthetic, ~8,000 words) | 557 s | **72–83 s** (the first four of five parts are done while the meeting runs) |
+| Total model time for that hour | 557 s | 316–361 s |
+| Action items in that hour with the right owner and deadline | 1 of 6 (with `qwen2.5:3b`) | 6 of 6 |
+| Wait after a 90-second meeting, live through `/ws/meeting` (Piper voices, Whisper, Ollama) | 40 s | 30–34 s |
+
+With `qwen2.5:3b` the summaries read better, but each call takes about twice as long. The wait after a 1-hour meeting was 165 s.
 
 ## 7. Hardware requirements and resource use
 
@@ -233,13 +287,13 @@ The provider only transcribes, fills the JSON schema or speaks. All decisions an
 ## 9. Tests
 
 ```bash
-cd backend && pytest -q            # 154 tests, ~30 s
-cd frontend && npx vitest run      # 25 tests
+cd backend && pytest -q            # 220 tests, ~40 s
+cd frontend && npx vitest run      # 74 tests
 ```
 
 The suites cover:
 - **Speech:** real Whisper on recorded WAVs (clear, long, multiple sentences), silence, noise, and the end of a turn being detected when background noise starts as the user stops.
-- **Interrupting:** normal speaking volume stops the assistant; its own echoed voice, steady noise and clicks do not.
+- **Interrupting:** normal speaking volume stops the assistant; its own echoed voice (strong or delayed, as over Bluetooth), steady noise and clicks do not, including while the reply is being prepared. Each sensitivity level, and the server dropping an echo that got through.
 - **Speaking:** real Piper output, the `/api/tts` limits and origin check, the visible browser-voice fallback, and interrupting a reply.
 - **LLM:** extraction, missing values, ambiguity, invalid JSON with retry, hallucinated options, prompt injection.
 - **Mapping:** exact, alias and fuzzy matches; duplicate names; unknown names; manual edits; invalid dropdown values.
@@ -260,19 +314,27 @@ Tests that need Ollama, a Whisper model or a Piper voice skip themselves when th
 | Panel says "Voice: Browser (on-device)" with "Piper unavailable: …" | The voice isn't downloaded or piper-tts isn't installed. Run `python -m app.download_models`, then press **Retry**. |
 | Voice sounds robotic | That's the browser fallback voice; see the row above. Or try another Piper voice. |
 | First reply takes 30–40 s | The model is loading. Later turns are faster. Keep `WHISPER_PRELOAD=true` and `PIPER_PRELOAD=true`. |
-| Every turn is slow (more than 15 s) | Use `OLLAMA_MODEL=qwen2.5:1.5b`. Close other heavy apps. |
+| Every turn is slow (more than 10 s) | Use the fastest setup: `WHISPER_MODEL=base.en` and `OLLAMA_MODEL=qwen2.5:1.5b` (see Configuration). Close other heavy apps. |
 | "Requested device not found" / no microphone | Connect a mic and press **Retry mic**. Meanwhile, type in the panel. |
 | Sentences are cut off | Raise `END_SILENCE_MS` (for example to 1200). |
 | Assistant keeps listening after I stop | Fixed: the noise level is now learned from the last 2 s, so a fan or office noise no longer keeps the turn open. Press **Pause** to end a turn at once. |
-| Assistant doesn't stop when I talk over it | Fixed: it now reacts to normal speaking volume within about 0.3 s. Use headphones, or keep the speaker volume moderate, if it doesn't. |
+| Assistant stops by itself, as if interrupted, while it is still asking | The mic is picking up its voice too strongly (loud speakers, speakerphone). Set **Interrupt** to *Low* in the panel, or `BARGE_IN_SENSITIVITY=low` for everyone. *Off* never interrupts. |
+| Assistant doesn't stop when I talk over it | Set **Interrupt** to *High*, or use a headset. On *Off* it never stops. |
+| Assistant keeps going while it fills the form | Fixed: the mic is paused from the end of your sentence until the reply has been spoken ("mic paused" in the panel). Say the rest after it answers, or type it. |
+| Meeting transcript lags behind ("catching up") | Normal on a slow CPU during long talking: lines catch up, and the rest is transcribed after you end the meeting. Meetings use `WHISPER_MODEL`; `base.en` is the fastest that is still accurate. |
+| Meeting shows "No sound is coming from the microphone" or "The microphone was disconnected" | The microphone is muted, unplugged or taken by another app (for example a call app), so the browser receives silence. Recording continues, with silence in its place. It reconnects by itself when the microphone comes back; otherwise plug it in and press **Retry**. |
+| No beep at 15:00 | The banner still shows; the beep needs the page to have been clicked once (browsers block sound before that). On phones, keep the screen on and the browser in front: phones stop the microphone of a browser in the background. |
+| Meeting summary failed | Usually Ollama wasn't running. The transcript is saved: open the meeting and press **Summarise**. |
 | A typed name is not accepted | `STRICT_VALIDATION=true` is set, which allows only existing records. Remove it (the default is no restrictions). |
 
 ## 11. Known limitations
 
 - **CPU-only latency is about 11 s per free-form sentence** with qwen2.5:3b (about 6 s with 1.5b). Rule-handled turns are instant. A GPU server brings this to about 1–2 s (estimate, not measured).
 - Local models occasionally miss a field. The rule backups catch common phrasings, the grounding step makes models drop values rather than invent them, and the review step catches gaps.
-- **Interrupting has been tested with simulated microphone levels, not yet on real phones.** Test it on the devices your users have.
+- **Interrupting has been tested with simulated microphone levels, built from real Piper speech and several echo strengths and delays, not yet on real phones.** Try it on the devices your users have, and set `BARGE_IN_SENSITIVITY` to suit them.
 - **Piper (`piper-tts`) is GPL-3.0 licensed.** That's fine for internal use. If you distribute this app to others, check the licence implications, or set `TTS_ENGINE=browser` and remove `piper-tts`.
 - The catalogs (clients, companies, deals, research) are demo seed data. Activity formats other than "Call" are placeholders, since the original screenshot shows only "Call". Replace both in `seed.py` and `form_spec.py`.
 - English is tuned and tested. Other languages work through Whisper, and Piper has voices for many languages, but the rule-based date and confirmation parsing is English-only.
 - File uploads are manual only. The assistant never attaches files.
+- **Meeting notes don't tell speakers apart.** The transcript is one stream of text without names, and the summary uses names only when people say them ("Anita, can you…"). Unbroken speech with no pause is cut at 28 s, which can garble one word at the cut.
+- Meeting summaries are written by a small local model and then checked against the transcript by word overlap. That check removes invented content, but it can also remove a correct statement that was paraphrased too freely, and it cannot catch every change in meaning. Check summaries before sending; each item links to its transcript lines.

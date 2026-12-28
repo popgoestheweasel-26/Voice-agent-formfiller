@@ -106,6 +106,23 @@ class Catalog:
             self._by_kind.setdefault(o.kind, []).append(o)
             self._by_id[o.id] = o
 
+    def name_hints(self, max_chars: int = 700) -> str:
+        """Client and company names for Whisper's prompt, so unusual names ("Fabrikam",
+        "Granite Peak") are heard correctly. Whisper reads at most ~220 tokens of prompt, so
+        the list is capped; clients come first because they are named most often."""
+        names: list[str] = []
+        for kind in ("clients", "companies", "deals"):
+            for o in sorted(self._by_kind.get(kind, []), key=lambda o: o.label):
+                n = o.label.split(" - ")[0].strip()
+                if n and n.lower() not in {x.lower() for x in names}:
+                    names.append(n)
+        out = "Names: "
+        for n in names:
+            if len(out) + len(n) + 2 > max_chars:
+                break
+            out += n + ", "
+        return out.rstrip(", ") + "." if names else ""
+
     def get(self, option_id: str, kind: str | None = None) -> CatalogOption | None:
         o = self._by_id.get(option_id)
         if o is None or (kind is not None and o.kind != kind):

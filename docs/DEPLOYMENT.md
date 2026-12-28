@@ -4,7 +4,7 @@ This guide sets up one Linux server that runs everything:
 - speech-to-text (Whisper)
 - understanding (Ollama)
 - speech output (Piper)
-- the web app
+- the web app, with the Activity form and the separate Meeting notes recorder
 
 Users open it in a browser on phone or laptop. Their devices only send microphone audio and play replies, so they need no installation and no special hardware.
 
@@ -192,7 +192,7 @@ echo "30 2 * * * root /usr/local/bin/activity-backup" > /etc/cron.d/activity-bac
 /usr/local/bin/activity-backup && ls -la /var/backups/activity-assistant
 ```
 
-This keeps 14 days of the database and uploads in `/var/backups/activity-assistant`. Copy that folder off the server regularly, for example with Hetzner Storage Box or rsync to another machine.
+This keeps 14 days of the activity and meeting databases and the uploads in `/var/backups/activity-assistant`. Meeting audio is mirrored to `meeting-audio/` instead of being copied every night, because it is large. Copy that folder off the server regularly, for example with Hetzner Storage Box or rsync to another machine.
 
 ## 12. Check it end to end
 
@@ -201,7 +201,9 @@ This keeps 14 days of the database and uploads in `/var/backups/activity-assista
    - "Hearing: Whisper large-v3-turbo · Understanding: Ollama qwen3:8b · Voice: Piper"
 2. Say: "I had a call with Rahul Sharma yesterday at 3 PM about the enterprise software deal." It should ask which Rahul Sharma. Answer "The one from Mumbai", then "That's all", then "Yes, save it".
 3. On a phone, repeat steps 1 and 2, on both Android Chrome and iPhone Safari. **Tap the screen once before the first reply** if no sound plays: iPhones only allow audio after a tap.
-4. Talk while the assistant is speaking. It should stop and listen.
+4. Talk while the assistant is speaking. It should stop and listen. Keep talking while it says "Filling the form… (mic paused)": that talk must not start another turn.
+5. **Meeting notes:** open the tab, start a recording and talk for two minutes, with a few names, one decision and one task ("Anita, can you send the report by Friday?"). End it. The summary should appear within a minute on a GPU server.
+6. **Reminders:** set `MEETING_REMINDER_MINUTES=1` in `backend/.env`, restart, and record again. At 1:00 you should hear the beep and see "1 minute has passed. Would you like to continue recording?". Do nothing: recording carries on, and the next reminder comes at 2:00. Set the value back to 15 and restart.
 
 ## 13. Updating
 
@@ -210,8 +212,11 @@ cd /opt/activity-assistant
 sudo -u activity git pull
 sudo -u activity backend/.venv/bin/pip install -r backend/requirements.txt
 (cd frontend && sudo -u activity npm ci && sudo -u activity npm run build)
+curl -s http://127.0.0.1:8000/api/health    # wait until "meetings_recording": 0
 systemctl restart activity-assistant
 ```
+
+**Restarting the backend ends any meeting that is being recorded.** Its transcript up to that moment is kept, marked "Interrupted", and can be summarised with **Summarise**. However, the people in that meeting have to start a new recording. So restart when `meetings_recording` is 0, outside meeting hours. Reloading Caddy is safe: open recordings are kept for 5 minutes (`stream_close_delay`), and they reconnect by themselves if cut.
 
 To change models: edit `backend/.env`, run `ollama pull <model>` and/or `python -m app.download_models <whisper-size>`, then restart the service.
 
@@ -222,12 +227,13 @@ To change models: edit `backend/.env`, run `ollama pull <model>` and/or `python 
 | Backend logs (no audio or transcripts are logged) | `journalctl -u activity-assistant -f` |
 | Model and GPU status | `curl -s 127.0.0.1:8000/api/providers/health`, `nvidia-smi`, `ollama ps` |
 | Is the site up? | Point an uptime monitor (e.g. UptimeRobot, free) at `https://assistant.yourcompany.com/api/health` |
-| Disk space | `df -h` (the models use ~8 GB; uploads grow over time) |
+| Disk space | `df -h`. The models use about 8 GB; uploads grow over time; meeting audio uses about 115 MB per recorded hour (`MEETING_KEEP_AUDIO=false` keeps text only). |
 
 ## 15. Capacity and scaling
 
 - **One GPU server** (GEX44, `qwen3:8b`): about 300 activities an hour at a comfortable load, or about 2,400 in an 8-hour day. This is an estimate; measure on your server with `python scripts/eval_llm.py qwen3:8b`.
 - **Users wait longer at peak:** sentences queue in Ollama. Raise `OLLAMA_NUM_PARALLEL` (GPU) or `MAX_VOICE_SESSIONS` (backend) if the GPU still has spare capacity in `nvidia-smi`.
+- **Meetings load the server for their whole length,** because Whisper transcribes continuously while they run. Each running meeting uses roughly what 5–10 people filling forms do (estimate). `MAX_MEETING_SESSIONS` (10) caps how many record at once. Most of the summary is written while the meeting runs, so after a one-hour meeting the summary needs about 1½ minutes with `qwen2.5:1.5b` and about 3 minutes with `qwen2.5:3b` on a 4-core laptop CPU (measured). On a GPU it should take seconds (estimate, not measured). Meetings share the Ollama queue with the form: while a meeting's summary is being written, form requests wait their turn.
 - **To grow:** add a second identical server behind a load balancer with sticky sessions. Each voice session stays on one server. Move the SQLite database to PostgreSQL first so both servers share the data.
 
 ## 16. Troubleshooting
@@ -242,10 +248,14 @@ To change models: edit `backend/.env`, run `ollama pull <model>` and/or `python 
 | Replies are slow (more than 5 s on a GPU) | `ollama ps` should show `100% GPU`. If it shows CPU, the GPU memory is full: lower `OLLAMA_NUM_PARALLEL` or use `qwen2.5:7b`. |
 | No spoken reply on iPhone | Tap the page once. iOS blocks audio until the user interacts. |
 | "Too many voice sessions" | Raise `MAX_VOICE_SESSIONS` in `backend/.env` and restart. |
+| Meeting recording stops when the phone screen locks or another app is opened | Phones stop the microphone of a browser in the background. Keep the meeting tab in front; the page keeps the screen on while recording. For long meetings, use a laptop. |
+| Meeting stuck on "Writing summary" for a long time | On a CPU-only server, a long meeting can take a few minutes, more if several meetings end together. On a GPU server, check `ollama ps`. |
+| Meeting summary failed | `systemctl status ollama`. Then open the meeting and press **Summarise**; the transcript is saved. |
 | Panel says "Voice: Browser (on-device)" | The Piper voice is missing: repeat step 6, then restart. |
 
 ## 17. What is not covered yet
 
-- **User login.** Add proper login, such as company SSO, before giving the app to many users. Basic auth (step 10) is a stopgap.
-- **Mobile data use.** About 6–7 MB per activity, because the microphone is streamed uncompressed. This can be reduced about 5×, if needed.
+- **User login.** Add proper login, such as company SSO, before giving the app to many users. Basic auth (step 10) is a stopgap. Without login, **everyone with access sees every meeting** in the Meeting notes list.
+- **Speaker names.** Meeting transcripts don't tell speakers apart.
+- **Mobile data use.** About 6–7 MB per activity, and about 115 MB per hour of meeting, because the microphone is streamed uncompressed. This can be reduced about 5×, if needed.
 - **This guide has not been run on a live server.** The configuration files and commands follow each tool's documented setup, but go through step 12 on your server before giving it to users.

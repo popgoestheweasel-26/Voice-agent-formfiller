@@ -8,8 +8,10 @@ import { useFormStore } from "../state/formStore";
 import { useUiStore } from "../state/uiStore";
 import {
   activityOf, clearSession, interruptAssistant, repeatQuestion, retry, sendText, setMode, setPanelOpen, startMic,
-  startSession, stopSession, togglePause, toggleTts, useVoice, type Activity,
+  setBargeInSensitivity, startSession, stopSession, togglePause, toggleTts, useVoice, type Activity,
 } from "../voice/voiceSession";
+import { SENSITIVITIES, type Sensitivity } from "../voice/bargeIn";
+import { isRecording, useMeeting } from "../meeting/meetingRecorder";
 import { ProviderBar } from "./ProviderBar";
 
 export const ACTIVITY_LABEL: Record<Activity, string> = {
@@ -17,9 +19,9 @@ export const ACTIVITY_LABEL: Record<Activity, string> = {
   connecting: "Connecting…",
   listening: "Listening",
   hearing: "Listening… (speech detected)",
-  transcribing: "Transcribing…",
-  processing: "Processing…",
-  updating_fields: "Updating fields…",
+  transcribing: "Transcribing… (mic paused)",
+  processing: "Filling the form… (mic paused)",
+  updating_fields: "Updating fields… (mic paused)",
   needs_clarification: "Needs clarification",
   ready_for_review: "Ready for review",
   saving: "Saving…",
@@ -69,13 +71,14 @@ function Orb({ activity, level, size = 64 }: { activity: Activity; level: number
 export function VoiceAssistant() {
   const state = useVoice();
   const activity = activityOf(state);
-  const { status, paused, mode, lines, lastQuestion, error, micError, panelOpen, micLevel, speaking, ttsOn } = state;
+  const { bargeIn, status, paused, mode, lines, lastQuestion, error, micError, panelOpen, micLevel, speaking, ttsOn } = state;
   const values = useFormStore((s) => s.values);
   const setReviewOpen = useUiStore((s) => s.setReviewOpen);
   const [text, setText] = useState("");
   const scroller = useRef<HTMLDivElement>(null);
   const prog = progress(values);
   const live = status === "ready" || status === "connecting";
+  const meetingBusy = useMeeting(isRecording);
 
   useEffect(() => {
     scroller.current?.scrollTo({ top: scroller.current.scrollHeight });
@@ -84,7 +87,7 @@ export function VoiceAssistant() {
   if (!panelOpen) {
     return (
       <button
-        onClick={() => { setPanelOpen(true); if (status === "idle") void startSession(); }}
+        onClick={() => { setPanelOpen(true); if (status === "idle" && !meetingBusy) void startSession(); }}
         className="fixed bottom-6 right-6 z-30 flex items-center gap-3 rounded-full bg-white py-2 pl-2 pr-5 shadow-xl ring-1 ring-slate-200 hover:shadow-2xl"
         aria-label="Open voice assistant"
       >
@@ -116,6 +119,12 @@ export function VoiceAssistant() {
 
       <ProviderBar />
 
+      {meetingBusy && !live && (
+        <div className="border-b bg-amber-50 px-4 py-2.5 text-sm text-amber-900">
+          A meeting is being recorded, so the microphone is in use. End the meeting first to fill the form by voice.
+        </div>
+      )}
+
       <div className="flex items-center gap-2 border-b px-4 py-2 text-xs">
         <span className="text-slate-500">Mode</span>
         <div className="inline-flex rounded-md bg-slate-100 p-0.5">
@@ -129,6 +138,20 @@ export function VoiceAssistant() {
             </button>
           ))}
         </div>
+        <label
+          className="flex items-center gap-1 text-slate-500"
+          title="How easily talking over the assistant stops it. Use Low (or headphones) if it stops by itself; Off to only stop it by tapping the orb."
+        >
+          Interrupt
+          <select
+            value={bargeIn}
+            onChange={(e) => setBargeInSensitivity(e.target.value as Sensitivity)}
+            className="rounded border border-slate-200 bg-white px-1 py-0.5 text-xs capitalize text-slate-700"
+            aria-label="Interrupt sensitivity"
+          >
+            {SENSITIVITIES.map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </label>
         <div className="ml-auto flex items-center gap-2" title={`${prog.filled} of ${prog.total} key fields filled`}>
           <div className="h-1.5 w-20 overflow-hidden rounded-full bg-slate-200">
             <div className="h-full rounded-full bg-violet-600 transition-all" style={{ width: `${prog.pct}%` }} />
@@ -204,6 +227,7 @@ export function VoiceAssistant() {
         <Ctl
           label={live ? "Stop" : "Start"}
           onClick={() => (live ? stopSession() : startSession())}
+          disabled={!live && meetingBusy}
           icon={status === "connecting" ? <Loader2 size={18} className="animate-spin" /> : live ? <X size={18} /> : <Mic size={18} />}
           primary={!live}
         />

@@ -27,9 +27,14 @@ class OllamaLLM:
         self.model = model
         self.keep_alive = keep_alive
         self.num_ctx = num_ctx
-        self._client = httpx.AsyncClient(base_url=base_url, timeout=timeout_s, transport=transport)
+        # Keep the connection open between turns (httpx drops idle ones after 5 s by default),
+        # so a turn does not wait for a new connection.
+        self._client = httpx.AsyncClient(base_url=base_url, timeout=timeout_s, transport=transport,
+                                         limits=httpx.Limits(keepalive_expiry=600))
 
-    async def complete_json(self, system: str, user: str, schema: dict[str, Any]) -> str:
+    async def complete_json(self, system: str, user: str, schema: dict[str, Any], *,
+                            num_ctx: int | None = None, num_predict: int = 512,
+                            timeout_s: float | None = None) -> str:
         body = {
             "model": self.model,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
@@ -37,10 +42,11 @@ class OllamaLLM:
             "stream": False,
             "think": False,             # thinking models (qwen3, ...) answer directly: no hidden reasoning delay
             "keep_alive": self.keep_alive,  # keep the model loaded between turns
-            "options": {"temperature": 0, "num_ctx": self.num_ctx, "num_predict": 512},
+            "options": {"temperature": 0, "num_ctx": num_ctx or self.num_ctx, "num_predict": num_predict},
         }
         try:
-            r = await self._client.post("/api/chat", json=body)
+            r = await self._client.post("/api/chat", json=body,
+                                        **({"timeout": timeout_s} if timeout_s else {}))
         except httpx.HTTPError as e:
             raise ProviderError(f"Ollama is not reachable at {self.base_url}. Is it running? ({e.__class__.__name__})") from e
         if r.status_code == 404:

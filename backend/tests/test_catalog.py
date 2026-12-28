@@ -51,3 +51,12 @@ def test_match_selected_for_removal():
     selected = [Option(id="co-002", label="XYZ Finance"), Option(id="co-001", label="ABC Capital")]
     assert match_selected(selected, "xyz finance").id == "co-002"
     assert match_selected(selected, "Contoso") is None
+
+
+def test_name_hints_for_speech_recognition(catalog):
+    hint = catalog.name_hints()
+    assert hint.startswith("Names: ") and hint.endswith(".")
+    assert "Rahul Sharma" in hint and "Bluewater Asset Management" in hint and "Fabrikam Inc" in hint
+    assert " - " not in hint                          # "ABC Capital - Block Trade" -> "ABC Capital"
+    assert hint.count("ABC Capital,") <= 1            # no duplicates
+    assert len(catalog.name_hints(max_chars=60)) <= 60  # capped for Whisper's prompt limit

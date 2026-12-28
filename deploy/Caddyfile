@@ -16,7 +16,11 @@ assistant.example.com {
 		reverse_proxy 127.0.0.1:8000
 	}
 	handle /ws/* {
-		reverse_proxy 127.0.0.1:8000
+		reverse_proxy 127.0.0.1:8000 {
+			# A config reload would otherwise cut live meeting recordings at once (they
+			# reconnect by themselves, but there is no need to drop them).
+			stream_close_delay 5m
+		}
 	}
 	handle {
 		root * /opt/activity-assistant/frontend/dist

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { configureTts, onTtsEngine, speak, stopSpeaking } from "./tts";
+import { configureTts, onTtsEngine, playbackReferenceDb, speak, stopSpeaking, wavEnvelope } from "./tts";
 
 class FakeAudio {
   static last: FakeAudio | null = null;
@@ -81,5 +81,46 @@ describe("speech output", () => {
     expect(aborted).toBe(true);
     expect(onStart).not.toHaveBeenCalled();
     expect(spoken).toEqual([]);
+  });
+});
+
+
+/** A PCM16 mono WAV: `parts` = [seconds, amplitude 0..1] of a 440 Hz tone. */
+function wav(parts: [number, number][], rate = 22050): ArrayBuffer {
+  const samples = parts.flatMap(([sec, amp]) => Array.from({ length: Math.round(sec * rate) }, (_, i) => amp * Math.sin((2 * Math.PI * 440 * i) / rate)));
+  const buf = new ArrayBuffer(44 + samples.length * 2);
+  const v = new DataView(buf);
+  const str = (o: number, t: string) => [...t].forEach((c, i) => v.setUint8(o + i, c.charCodeAt(0)));
+  str(0, "RIFF"); v.setUint32(4, 36 + samples.length * 2, true); str(8, "WAVE");
+  str(12, "fmt "); v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, "data"); v.setUint32(40, samples.length * 2, true);
+  samples.forEach((x, i) => v.setInt16(44 + i * 2, Math.round(x * 32767), true));
+  return buf;
+}
+
+describe("reply loudness (for telling echo from the user)", () => {
+  it("reads a WAV's loudness every 20 ms", () => {
+    const env = wavEnvelope(wav([[0.2, 0], [0.2, 0.5], [0.2, 0.05]]))!;
+    expect(env.length).toBe(30);
+    expect(env[5]).toBeLessThan(-80);                    // silence
+    expect(env[15]).toBeCloseTo(-9, 0);                  // 0.5 sine = -9 dBFS
+    expect(env[25]).toBeCloseTo(-29, 0);
+    expect(wavEnvelope(new TextEncoder().encode("not a wav file at all, definitely not").buffer)).toBeNull();
+  });
+
+  it("reports the loudest point of the last 0.4 s of playback, and nothing for the browser voice", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(wav([[0.5, 0.5], [1, 0]]), { status: 200 })));
+    speak("Hello", () => undefined, () => undefined);
+    await vi.waitFor(() => expect(FakeAudio.last).not.toBeNull());
+    const a = FakeAudio.last! as unknown as { currentTime: number };
+    a.currentTime = 0.3;
+    expect(playbackReferenceDb()).toBeCloseTo(-9, 0);
+    a.currentTime = 0.8;                                  // 0.3 s after the tone: still inside the window
+    expect(playbackReferenceDb()).toBeCloseTo(-9, 0);
+    a.currentTime = 1.2;
+    expect(playbackReferenceDb()!).toBeLessThan(-80);
+    stopSpeaking();
+    expect(playbackReferenceDb()).toBeNull();
   });
 });

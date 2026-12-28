@@ -328,3 +328,35 @@ async def test_rule_backup_client_with_same_named_people_still_asks():
     browser, eng = make(FakeLLM(blank()))
     out = await eng.handle("I had a call with Rahul Sharma yesterday.")
     assert out.kind == "clarification" and browser.state.fund_client is None
+
+
+SMALL_MODEL_COPY = "I had a call with ABC Capital today at 3pm about the quarterly investment review."
+
+
+async def test_topic_copied_into_deal_and_sentence_copied_into_notes_are_dropped():
+    # What qwen2.5:1.5b actually returned for this sentence.
+    browser, eng = make(FakeLLM(blank(
+        fund_client={"name": "ABC Capital", "qualifier": None}, deal="quarterly investment review",
+        date="today", time="3pm", topic="Quarterly Investment Review", activity_format="Call",
+        notes=SMALL_MODEL_COPY)), strict=False)   # the app's default: no input restrictions
+    await eng.handle(SMALL_MODEL_COPY)
+    s = browser.state
+    assert s.fund_client.id == "cli-001" and s.topic == "Quarterly Investment Review"
+    assert s.deal is None                       # no deal was mentioned
+    assert s.notes_html == ""                   # nothing beyond the fields already filled
+
+
+async def test_named_deals_are_kept():
+    browser, eng = make(FakeLLM(blank(deal="the widget deal")), strict=False)
+    await eng.handle("Tag it with the widget deal.")
+    assert browser.state.deal.label.lower().endswith("widget deal")
+    browser, eng = make(FakeLLM(blank(deal="Contoso series C")), strict=False)
+    await eng.handle("It was about Contoso series C.")
+    assert "contoso" in browser.state.deal.label.lower()   # "series C" counts as naming a deal
+
+
+async def test_a_sentence_that_is_only_a_note_is_kept():
+    text = "They want a revised proposal by Friday."
+    browser, eng = make(FakeLLM(blank(notes=text)), strict=False)
+    await eng.handle(text)
+    assert "revised proposal" in browser.state.notes_html

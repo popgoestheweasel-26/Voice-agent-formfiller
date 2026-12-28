@@ -35,6 +35,7 @@ export const useUiStore = create<UiStore>((set, get) => ({
     max_file_bytes: 25 * 1024 * 1024,
     strict_validation: false,
     tts_engine: "piper",
+    barge_in: "normal",
   },
   toasts: [],
   reviewOpen: false,

@@ -40,6 +40,18 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _choice(name: str, options: tuple[str, ...], default: str) -> str:
+    v = os.getenv(name, default).strip().lower()
+    return v if v in options else default
+
+
 def is_loopback_url(url: str) -> bool:
     host = (urlparse(url).hostname or "").lower()
     return host in LOOPBACK_HOSTS
@@ -54,6 +66,7 @@ class Settings:
     whisper_model_dir: Path
     whisper_language: str | None    # e.g. "en"; None = auto-detect
     whisper_preload: bool
+    whisper_name_hints: bool        # give Whisper the client/company names to expect
     # Language model (Ollama, localhost only)
     ollama_base_url: str
     ollama_model: str
@@ -74,6 +87,19 @@ class Settings:
     max_sessions: int
     max_utterance_s: int
     end_silence_ms: int
+    barge_in_sensitivity: str       # off | low | normal | high: talking over the assistant
+    # Meeting recorder (separate from the Activity form: own database and audio folder)
+    meetings_database_path: Path
+    meetings_dir: Path
+    # Meetings use the form assistant's Whisper and Ollama models and context size: one copy
+    # of each model in memory, and Ollama never reloads when switching between the two.
+    meeting_reminder_s: float       # beep + "continue recording?" every this many seconds (15 min)
+    meeting_max_s: float            # safety cap: a forgotten recording stops here (8 h)
+    meeting_resume_s: float         # a dropped connection / reloaded page can resume within this
+    meeting_keep_audio: bool
+    meeting_live_summary: bool      # summarise finished parts while the meeting is still recorded
+    meeting_llm_timeout_s: float
+    max_meeting_sessions: int
 
 
 @lru_cache
@@ -92,7 +118,8 @@ def get_settings() -> Settings:
         whisper_model_dir=_path(os.getenv("WHISPER_MODEL_DIR", "models")),
         whisper_language=None if language == "auto" else language,
         whisper_preload=_bool("WHISPER_PRELOAD", True),
-        ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/"),
+        whisper_name_hints=_bool("WHISPER_NAME_HINTS", True),
+        ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/"),
         ollama_model=os.getenv("OLLAMA_MODEL", "qwen2.5:3b"),
         ollama_timeout_s=float(os.getenv("OLLAMA_TIMEOUT_S", "120")),
         ollama_keep_alive=os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
@@ -112,4 +139,14 @@ def get_settings() -> Settings:
         max_sessions=_int("MAX_VOICE_SESSIONS", 4),
         max_utterance_s=_int("MAX_UTTERANCE_SECONDS", 30),
         end_silence_ms=_int("END_SILENCE_MS", 800),
+        barge_in_sensitivity=_choice("BARGE_IN_SENSITIVITY", ("off", "low", "normal", "high"), "normal"),
+        meetings_database_path=_path(os.getenv("MEETINGS_DATABASE_PATH", "data/meetings.db")),
+        meetings_dir=_path(os.getenv("MEETINGS_DIR", "data/meetings")),
+        meeting_reminder_s=max(_float("MEETING_REMINDER_MINUTES", 15.0), 0.01) * 60,
+        meeting_max_s=max(_float("MEETING_MAX_MINUTES", 480.0), 0.01) * 60,
+        meeting_resume_s=max(_float("MEETING_RESUME_SECONDS", 180.0), 1.0),
+        meeting_keep_audio=_bool("MEETING_KEEP_AUDIO", True),
+        meeting_live_summary=_bool("MEETING_LIVE_SUMMARY", True),
+        meeting_llm_timeout_s=_float("MEETING_LLM_TIMEOUT_S", 900.0),
+        max_meeting_sessions=_int("MAX_MEETING_SESSIONS", 2),
     )

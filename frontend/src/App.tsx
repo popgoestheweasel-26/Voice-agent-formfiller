@@ -1,11 +1,16 @@
 import { CheckCircle2, ListChecks, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ActivityForm } from "./components/ActivityForm";
+import { MeetingNotes } from "./components/MeetingNotes";
+import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
 import { ReviewDialog } from "./components/ReviewDialog";
 import { Toasts } from "./components/Toasts";
 import { VoiceAssistant } from "./components/VoiceAssistant";
 import { fetchMeta } from "./lib/api";
+import { clock } from "./meeting/format";
+import { isRecording, useElapsed, useMeeting } from "./meeting/meetingRecorder";
 import { configureTts } from "./voice/tts";
+import { configureBargeIn } from "./voice/voiceSession";
 import { useUiStore } from "./state/uiStore";
 
 export default function App() {
@@ -15,9 +20,14 @@ export default function App() {
   const reviewOpen = useUiStore((s) => s.reviewOpen);
   const setReviewOpen = useUiStore((s) => s.setReviewOpen);
   const [reviewed, setReviewed] = useState(false);
+  const [tab, setTab] = useState<"activity" | "meetings">("activity");
+  const recording = useMeeting(isRecording);
+  const elapsed = useElapsed();
+  const reminderOpen = useMeeting((s) => s.reminder !== null);
+  const resumable = useMeeting((s) => s.resumable !== null && s.status === "idle");
 
   useEffect(() => {
-    fetchMeta().then((m) => { setMeta(m); configureTts(m.tts_engine !== "browser"); }).catch(() => toast("Could not reach the backend. Start it on port 8000.", "error"));
+    fetchMeta().then((m) => { setMeta(m); configureTts(m.tts_engine !== "browser"); configureBargeIn(m.barge_in); }).catch(() => toast("Could not reach the backend. Start it on port 8000.", "error"));
   }, [setMeta, toast]);
 
   // After a review has been opened once, keep highlighting missing required fields.
@@ -25,6 +35,39 @@ export default function App() {
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-8 pb-32">
+      <nav className="mb-4 flex items-center gap-1" aria-label="Sections">
+        {([["activity", "Activity form"], ["meetings", "Meeting notes"]] as const).map(([key, label]) => (
+          <button
+            key={key}
+            onClick={() => setTab(key)}
+            aria-current={tab === key ? "page" : undefined}
+            className={`rounded-md px-4 py-2 text-sm font-medium ${tab === key ? "bg-white text-slate-900 shadow-sm ring-1 ring-slate-200" : "text-slate-600 hover:bg-white/60"}`}
+          >
+            {label}
+          </button>
+        ))}
+        {recording && tab !== "meetings" && (
+          <button onClick={() => setTab("meetings")} className="ml-auto inline-flex items-center gap-2 rounded-full bg-red-50 px-3 py-1.5 text-xs font-medium text-red-700 ring-1 ring-red-200">
+            <span className="h-2 w-2 animate-pulse rounded-full bg-red-600" /> Recording meeting · {clock(elapsed)}
+            {reminderOpen && <span className="rounded bg-amber-100 px-1.5 text-amber-800">Continue?</span>}
+          </button>
+        )}
+        {resumable && tab !== "meetings" && (
+          <button onClick={() => setTab("meetings")} className="ml-auto inline-flex items-center gap-2 rounded-full bg-amber-50 px-3 py-1.5 text-xs font-medium text-amber-800 ring-1 ring-amber-200">
+            A meeting recording was interrupted · Resume
+          </button>
+        )}
+      </nav>
+      {tab === "meetings" ? (
+        <div className="rounded-lg bg-white shadow-sm ring-1 ring-slate-200">
+          <header className="border-b border-slate-200 px-7 py-5">
+            <h1 className="text-2xl font-semibold text-slate-900">Meeting notes</h1>
+          </header>
+          <PanelErrorBoundary>
+            <MeetingNotes />
+          </PanelErrorBoundary>
+        </div>
+      ) : (
       <div className="rounded-lg bg-white shadow-sm ring-1 ring-slate-200">
         <header className="flex items-center justify-between border-b border-slate-200 px-7 py-5">
           <h1 className="text-2xl font-semibold text-slate-900">Activity</h1>
@@ -45,7 +88,8 @@ export default function App() {
         )}
         <ActivityForm showMissing={reviewed} />
       </div>
-      <VoiceAssistant />
+      )}
+      {tab === "activity" && <VoiceAssistant />}
       <ReviewDialog />
       <Toasts />
     </div>

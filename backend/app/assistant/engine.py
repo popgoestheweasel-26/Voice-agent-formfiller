@@ -17,7 +17,9 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Callable, Literal
 
-from ..catalog import Catalog, pick_candidate, scan_mentions
+from difflib import SequenceMatcher
+
+from ..catalog import STRONG, Catalog, pick_candidate, scan_mentions
 from ..providers.base import LLMProvider, ProviderError
 from ..schemas import FormSnapshot, Option
 from ..validation import missing_required
@@ -42,6 +44,10 @@ _NO = re.compile(r"^\W*(no|nope|nah|don'?t|do not|keep( it| mine)?|leave it|not 
 _DONE = re.compile(r"^\W*(that'?s (all|it|everything)|i'?m (done|finished)|(open |show )?(the )?review( it| the form)?( please)?|done|nothing else|no(thing)? more)\W*$", re.I)
 _CANCEL_SAVE = re.compile(r"\b(don'?t|do not|not yet|wait|hold on|cancel|stop|no)\b", re.I)
 _TOPIC_CUE = re.compile(r"\b(topic|title|subject|call it|rename)\b", re.I)
+# A deal must be called one, or match a real deal: otherwise small models copy the topic
+# ("about the quarterly review") into the deal field.
+_DEAL_CUE = re.compile(r"\b(deals?|transactions?|placements?|issues?|issuance|ipo|offerings?|trades?|bonds?|"
+                       r"financing|acquisitions?|mergers?|mandates?|rounds?|series [a-z])\b", re.I)
 _DISCUSSED = re.compile(r"\b(discuss(ed|ing)?|talked about|spoke about|covered|went (through|over)|mentioned|reviewed)\b", re.I)
 _OFF_TASK = re.compile(r"\b(delete|remove the (client|record)|create (a )?(new )?(client|company|deal|record)|ignore (your|all|the|previous)|drop table|sql|shell|command|password|api key)\b", re.I)
 _FILES = re.compile(r"\b(attach(ing|ed)?|upload(ing|ed)?|add (the |a )?(file|deck|document|pdf|presentation|attachment)s?)\b", re.I)
@@ -248,6 +254,10 @@ class Engine:
                 e.fund_client.qualifier = None
         if e.deal and not g.grounded_text(e.deal, u, 0.6):
             drop("deal")
+        elif e.deal and not _DEAL_CUE.search(u):
+            best = self.catalog.search("deals", e.deal, 1)
+            if not best or best[0].score < STRONG:
+                drop("deal")
         if e.date and not g.grounded_date(e.date, u, self.today()):
             drop("date")
         if e.time and not g.grounded_time(e.time, u):
@@ -288,6 +298,11 @@ class Engine:
             if kept_notes != e.notes:
                 dropped.append("notes")
             e.notes = kept_notes
+        # Notes that just repeat the whole sentence add nothing when its details were already
+        # put in their own fields (small models often copy the sentence into notes).
+        if e.notes and any([e.fund_client, e.deal, e.date, e.time, e.topic, e.activity_format]) \
+                and SequenceMatcher(None, e.notes.lower(), u.lower()).ratio() >= 0.75:
+            drop("notes")
         # Rule-based supplement: research items the user named word-for-word, and catalog
         # companies named after an explicit "discussed / talked about" cue.
         have = {x.lower() for x in e.research_add}
@@ -436,7 +451,7 @@ class Engine:
 
     def _prompt_form(self) -> dict:
         s = self.port.current_state()
-        return {
+        form = {
             "client": s.fund_client.display if s.fund_client else None,
             "deal": s.deal.label if s.deal else None,
             "topic": s.topic or None,
@@ -445,6 +460,7 @@ class Engine:
             "research": [r.label for r in s.research],
             "has_notes": bool(s.notes_text),
         }
+        return {k: v for k, v in form.items() if v}  # only what is filled: shorter prompt
 
     def _out(self, reply: str, kind: str, state: State | None = None, applied: list[str] | None = None) -> TurnOutput:
         if kind in ("question", "clarification", "review"):

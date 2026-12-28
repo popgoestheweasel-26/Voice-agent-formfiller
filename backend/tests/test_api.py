@@ -16,7 +16,10 @@ class FakeSpeech:
     local = True
     model_name = "fake"
 
-    async def transcribe(self, pcm16: bytes, sample_rate: int = 16000) -> str:
+    hints: list = []
+
+    async def transcribe(self, pcm16: bytes, sample_rate: int = 16000, hint: str | None = None) -> str:
+        FakeSpeech.hints.append(hint)
         return "I had a call with ABC Capital"
 
     async def health(self) -> Health:
@@ -73,10 +76,24 @@ def client(tmp_path, monkeypatch):
     config.get_settings.cache_clear()
 
 
+def test_barge_in_sensitivity_setting(monkeypatch):
+    from app.config import get_settings
+
+    try:
+        for value, expected in [("low", "low"), (" OFF ", "off"), ("High", "high"), ("loud", "normal"), ("", "normal")]:
+            monkeypatch.setenv("BARGE_IN_SENSITIVITY", value)
+            get_settings.cache_clear()
+            assert get_settings().barge_in_sensitivity == expected
+    finally:
+        monkeypatch.delenv("BARGE_IN_SENSITIVITY")
+        get_settings.cache_clear()
+
+
 def test_meta_and_health(client):
     meta = client.get("/api/meta").json()
     assert meta["strict_validation"] is False and meta["tts_engine"] == "piper"   # no input restrictions by default
     assert not {"default_ai_mode", "online_available"} & set(meta)   # no online mode any more
+    assert meta["barge_in"] == "normal"
     h = client.get("/api/providers/health").json()
     assert {"ready", "speech", "llm", "tts"} <= set(h)
     assert (h["speech"]["provider"], h["llm"]["provider"], h["tts"]["provider"]) == ("whisper-local", "ollama", "piper")
@@ -168,5 +185,49 @@ def test_websocket_audio_goes_through_vad_and_speech(client):
             ws.send_bytes(audio[i:i + 1280])
         t, seen = _drain_until(ws, "user_transcript")
         assert t["text"] == "I had a call with ABC Capital" and t["source"] == "speech"
+        assert "Rahul Sharma" in FakeSpeech.hints[-1] and "Fabrikam" in FakeSpeech.hints[-1]  # names to expect
         states = [m["state"] for m in seen if m["type"] == "state"]
         assert "hearing" in states and "transcribing" in states
+
+
+def _utterance_messages(ws) -> list[dict]:  # noqa: ANN001
+    """Messages from one spoken utterance until the session is listening again or answers."""
+    seen = []
+    while True:
+        m = json.loads(ws.receive_text())
+        seen.append(m)
+        if m["type"] == "user_transcript" or (m["type"] == "state" and m["state"] == "listening"
+                                              and any(x.get("state") == "transcribing" for x in seen)):
+            return seen
+
+
+def test_websocket_discards_the_assistants_own_echo_after_an_interruption(client):
+    """FakeSpeech "hears" a phrase from the greeting: after a barge-in at that point of the
+    greeting it is the assistant's own voice and must not become a turn. Without a barge-in,
+    or at another point of the reply, the same words are the user's and are kept."""
+    import numpy as np
+    from tests.test_speech import load, silence
+
+    client.app.state.providers = FakeProviders(FakeLLM(blank()))
+    audio = np.concatenate([silence(0.6), load("clear.wav"), silence(1.2)]).tobytes()
+
+    def speak(ws):  # noqa: ANN001
+        for i in range(0, len(audio), 1280):
+            ws.send_bytes(audio[i:i + 1280])
+        return _utterance_messages(ws)
+
+    with client.websocket_connect("/ws/voice") as ws:
+        ws.send_text(json.dumps({"type": "hello", "form_state": {}, "today": "2026-12-24"}))
+        greeting, _ = _drain_until(ws, "assistant")
+        assert "I had a call with ABC Capital" in greeting["text"]
+
+        # Interrupted while "...I had a call with ABC Capital..." was playing: echo, ignored.
+        ws.send_text(json.dumps({"type": "barge_in", "played_s": 5.5, "total_s": 7.0}))
+        seen = speak(ws)
+        assert not any(m["type"] == "user_transcript" for m in seen)
+        assert not any(m.get("state") == "processing" for m in seen)
+
+        # Interrupted at the very start of the greeting: those words had not played yet.
+        ws.send_text(json.dumps({"type": "barge_in", "played_s": 0.4, "total_s": 7.0}))
+        seen = speak(ws)
+        assert any(m["type"] == "user_transcript" for m in seen)

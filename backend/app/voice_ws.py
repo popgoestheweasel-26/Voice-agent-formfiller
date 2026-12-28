@@ -5,6 +5,8 @@ Browser -> server
   {"type":"hello", interaction_mode, form_state, today, timezone}   (first)
   {"type":"text", text}                      typed message
   {"type":"flush"}                           end the current utterance now (pause)
+  {"type":"barge_in", played_s, total_s}     the user talked over the reply (at played_s of
+                                             total_s seconds, if known); audio follows
   {"type":"interaction_mode", mode}          user switched continuous/guided in the UI
   {"type":"form_state", state, manual_fields}
   {"type":"patch_result"|"action_result", request_id, result, state}
@@ -18,6 +20,10 @@ Server -> browser
   {"type":"apply_patch", request_id, patch}   {"type":"action", request_id, action, payload}
   {"type":"mode", mode}   {"type":"error", message, recoverable}
 
+Listening pauses while the assistant works: from the end of an utterance until its reply
+has been sent, incoming microphone audio is dropped, so speech, other voices or the
+assistant's own echo heard meanwhile never start another turn. Typed messages still queue.
+
 Raw audio and transcript text are never written to the logs.
 """
 
@@ -26,6 +32,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import uuid
 from datetime import date
 from typing import Any
@@ -48,6 +55,57 @@ MAX_TYPED_CHARS = 1500
 FRONTEND_TIMEOUT_S = 10.0
 
 
+_WORD = re.compile(r"[a-z0-9']+")
+
+
+ECHO_WINDOW_S = 2.5   # an echo can only contain what played shortly before the interruption
+ECHO_TAIL_S = 1.0     # ...and it stops when playback stops: it ends within ~1 s of that point
+
+
+def _longest_run(heard: list[str], said: list[str], min_end: float = 0.0) -> int:
+    """Length of the longest stretch of consecutive words shared by both lists, counting
+    only stretches that end at or after position min_end of `said`."""
+    best = 0
+    prev = [0] * (len(said) + 1)
+    for w in heard:
+        cur = [0] * (len(said) + 1)
+        for j, s in enumerate(said, 1):
+            if w == s:
+                cur[j] = prev[j - 1] + 1
+                if j >= min_end:
+                    best = max(best, cur[j])
+        prev = cur
+    return best
+
+
+def is_own_echo(heard: str, reply: str, played_s: float | None = None, total_s: float | None = None) -> bool:
+    """True when what was "heard" after an interruption is just the assistant's own reply
+    coming back through the speakers: it repeats one continuous stretch of the words that
+    were playing just before the interruption, and that stretch reaches the point where
+    playback stopped (an echo cannot outlast the sound). A user answering by repeating an
+    option from earlier in the question ("Rahul Sharma from ABC Technologies") is kept.
+    Short answers ("yes", "the second one") are never treated as echo."""
+    words = _WORD.findall(heard.lower())
+    said = _WORD.findall(reply.lower())
+    min_end = 0.0
+    if played_s is not None and total_s and total_s > 0 and said:
+        # Words are spread evenly over the reply's duration: precise enough for a window.
+        per_s = len(said) / total_s
+        at = len(said) * min(played_s / total_s, 1.0)
+        start = max(0, int((played_s - ECHO_WINDOW_S) * per_s) - 1)
+        said = said[start:min(len(said), int(at) + 2)]
+        min_end = at - start - max(2.0, ECHO_TAIL_S * per_s)
+        min_words, contiguous = 3, 0.75
+    else:
+        min_words, contiguous = 6, 0.9   # position unknown (browser voice): only long, near-exact repeats
+    if len(words) < min_words or not said:
+        return False
+    # Echo reproduces one continuous stretch of what was playing (allowing a misheard word);
+    # a user's answer at most shares a fragment with it.
+    overlap = sum(w in set(said) for w in words) / len(words)
+    return overlap >= 0.8 and _longest_run(words, said, min_end) >= contiguous * len(words)
+
+
 class VoiceSession:
     def __init__(self, ws: WebSocket, settings: Settings, catalog: Catalog, providers: Providers):
         self.ws = ws
@@ -59,8 +117,13 @@ class VoiceSession:
         self._send_lock = asyncio.Lock()
         self._pending: dict[str, asyncio.Future] = {}
         self._turns: asyncio.Queue = asyncio.Queue(maxsize=8)
+        self._busy = False   # a turn is being worked on: microphone audio is ignored
+        self.last_reply = ""
+        self._after_barge_in = False
+        self._barge_at: tuple[float | None, float | None] = (None, None)
         self.engine: Engine | None = None
         self.speech = None
+        self.hint = catalog.name_hints() if catalog is not None and settings.whisper_name_hints else None
         self.segmenter = Segmenter(VadConfig(end_silence_ms=settings.end_silence_ms,
                                              max_utterance_s=settings.max_utterance_s))
 
@@ -82,6 +145,9 @@ class VoiceSession:
 
     # ------------------------------------------------------------ helpers
     async def _send(self, message: dict) -> None:
+        if message.get("type") == "assistant" and message.get("text"):
+            self.last_reply = str(message["text"])
+            self._after_barge_in = False
         async with self._send_lock:
             await self.ws.send_text(json.dumps(message))
 
@@ -158,9 +224,7 @@ class VoiceSession:
             if message["type"] == "websocket.disconnect":
                 return
             if (data := message.get("bytes")) is not None:
-                if len(data) > MAX_AUDIO_FRAME:
-                    continue
-                self._on_events(self.segmenter.feed(data))
+                self.accept_audio(data)
                 continue
             text = message.get("text")
             if not text or len(text) > MAX_TEXT_FRAME:
@@ -173,6 +237,11 @@ class VoiceSession:
                 continue
             await self._on_json(msg)
 
+    def accept_audio(self, data: bytes) -> None:
+        if len(data) > MAX_AUDIO_FRAME or self._busy:
+            return  # paused while filling the form
+        self._on_events(self.segmenter.feed(data))
+
     def _on_events(self, events: list[tuple[str, bytes]]) -> None:
         for kind, payload in events:
             if kind == "start":
@@ -180,7 +249,11 @@ class VoiceSession:
             elif kind == "discarded":
                 asyncio.create_task(self._state("listening"))
             elif kind == "utterance":
+                # Pause listening now; it resumes when this turn's reply has been sent.
+                self._busy = True
+                self.segmenter.reset()
                 self._enqueue(("audio", payload))
+                return
 
     def _enqueue(self, item: tuple[str, Any]) -> None:
         try:
@@ -195,6 +268,12 @@ class VoiceSession:
             t = str(msg.get("text", "")).strip()[:MAX_TYPED_CHARS]
             if t:
                 self._enqueue(("text", t))
+        elif kind == "barge_in":
+            self._after_barge_in = True
+            try:
+                self._barge_at = (float(msg["played_s"]), float(msg["total_s"]))
+            except (KeyError, TypeError, ValueError):
+                self._barge_at = (None, None)
         elif kind == "flush":
             self._on_events(self.segmenter.flush())
         elif kind == "interaction_mode" and msg.get("mode") in ("continuous", "guided") and self.engine:
@@ -215,6 +294,7 @@ class VoiceSession:
     async def _turn_worker(self) -> None:
         while True:
             kind, payload = await self._turns.get()
+            self._busy = True
             try:
                 await self._turn(kind, payload)
             except Exception:  # noqa: BLE001 - one bad turn must not end the session
@@ -222,6 +302,10 @@ class VoiceSession:
                 await self._send({"type": "assistant", "kind": "error",
                                   "text": "Something went wrong processing that. Your form is unchanged."})
                 await self._state("listening")
+            finally:
+                if self._turns.empty():
+                    self.segmenter.reset()
+                    self._busy = False
 
     async def _turn(self, kind: str, payload: Any) -> None:
         assert self.engine is not None
@@ -233,7 +317,7 @@ class VoiceSession:
         if kind == "audio":
             await self._state("transcribing")
             try:
-                text = await self.speech.transcribe(payload)  # type: ignore[union-attr]
+                text = await self.speech.transcribe(payload, hint=self.hint)  # type: ignore[union-attr]
             except ProviderError as e:
                 await self._send({"type": "error", "message": str(e), "recoverable": True})
                 await self._state("error")
@@ -241,6 +325,13 @@ class VoiceSession:
             if not text:
                 await self._state("listening")
                 return
+            if self._after_barge_in:
+                self._after_barge_in = False
+                if is_own_echo(text, self.last_reply, *self._barge_at):
+                    # The interruption was the assistant hearing itself: ignore it.
+                    log.info("discarded an utterance that was the assistant's own echo")
+                    await self._state("listening")
+                    return
             await self._send({"type": "user_transcript", "text": text, "source": "speech"})
         else:
             text = payload

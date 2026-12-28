@@ -85,6 +85,8 @@ export interface Meta {
   /** false: the form accepts any input (free-text options, any format, nothing required). */
   strict_validation: boolean;
   tts_engine: "piper" | "browser";
+  /** Default for talking over the assistant: off | low | normal | high. */
+  barge_in?: string;
 }
 
 export interface ProviderHealth {

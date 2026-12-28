@@ -25,7 +25,7 @@ class SpeechProvider(Protocol):
     name: str
     local: bool
 
-    async def transcribe(self, pcm16: bytes, sample_rate: int = 16000) -> str:
+    async def transcribe(self, pcm16: bytes, sample_rate: int = 16000, hint: str | None = None) -> str:
         """Transcribe 16-bit mono PCM. Returns "" for silence."""
         ...
 

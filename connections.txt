@@ -1,0 +1,811 @@
+==========================================================================================
+ CONNECTIONS GUIDE
+ Hosting the Python voice assistant on a server and connecting it to a .NET application
+==========================================================================================
+
+Contents
+  0.  Read this first
+  1.  How the pieces fit together
+  2.  Choose a server layout
+  3.  Host the Python service
+        3A. Windows Server (same machine as the .NET app)
+        3B. Linux server (separate AI machine, recommended with a GPU)
+  4.  Build the web UI for hosting inside the .NET app
+  5.  The .NET side
+        5.1 Packages
+        5.2 appsettings.json
+        5.3 Program.cs
+        5.4 IIS settings
+        5.5 Showing the assistant in your .NET pages
+        5.6 Calling the Python API from C#
+        5.7 Getting saved activities into the .NET database
+        5.8 Meeting notes in the .NET app
+  6.  API reference (what the Python service offers)
+  7.  Security checklist
+  8.  Configuration reference (backend/.env)
+  9.  Go-live checklist
+  10. Troubleshooting
+  11. Not built yet: gaps to close for a full integration
+  12. Alternative layout without a .NET reverse proxy
+
+
+------------------------------------------------------------------------------------------
+0. READ THIS FIRST
+------------------------------------------------------------------------------------------
+
+What the Python part is
+  - One FastAPI web service (backend/app). It runs as one process:
+      uvicorn app.main:app --port 8000 --workers 1
+  - It offers a REST API (/api/...) and two WebSockets:
+      /ws/voice    the voice form assistant
+      /ws/meeting  the meeting recorder
+  - It uses three local AI programs on the same machine. No internet and no API keys:
+      Whisper   speech to text. Runs inside the Python process.
+      Ollama    the language model. A separate service on 127.0.0.1:11434.
+      Piper     the spoken voice. Runs inside the Python process.
+  - It stores its data in SQLite files and folders:
+      backend/data/activity.db        saved activities, plus the client/company/deal list
+      backend/data/uploads/<id>/      files attached to activities
+      backend/data/meetings.db        meetings, transcripts and summaries
+      backend/data/meetings/*.wav     meeting audio
+
+What the web UI is
+  - A React app (frontend/). "npm run build" turns it into static files in frontend/dist.
+  - The browser needs it, because the microphone capture, the live voice protocol and the
+    meeting recorder are written in it. Your .NET app SHOWS this UI. It does not
+    re-implement it.
+
+How the two connect, in short
+  - The browser talks to the Python service THROUGH your .NET app. The .NET app acts as a
+    reverse proxy (Microsoft's YARP library), so:
+      * your .NET login protects the assistant,
+      * everything has one web address: no CORS and no extra domain,
+      * the Python service is never reachable from the internet.
+  - The .NET backend calls the Python REST API directly (server to server, HttpClient) to
+    read meetings, summaries and saved activities into its own database.
+
+Five facts that matter for the design
+  1. The Python service has NO login of its own. Anything that can reach port 8000 can
+     read and delete meetings. It must listen only on 127.0.0.1, or on a private IP that
+     only the .NET server can reach.
+  2. Run it with ONE worker (--workers 1). The models live in that process's memory, and
+     live meetings are held in memory too.
+  3. Restarting the Python service ends any meeting being recorded at that moment. The
+     transcript so far is kept, marked "Interrupted", and can be summarised. Restart
+     when GET /api/health shows "meetings_recording": 0.
+  4. The browser microphone only works over HTTPS (or on http://localhost).
+  5. The web UI calls fixed paths at the root of the site: /api/..., /ws/... and
+     /worklets/... Section 5 shows how to route exactly those paths to Python, and why
+     your .NET app must not use the same paths for anything else.
+
+
+------------------------------------------------------------------------------------------
+1. HOW THE PIECES FIT TOGETHER
+------------------------------------------------------------------------------------------
+
+   User's browser (laptop / phone)
+        |
+        |  HTTPS + WSS, one address: https://app.yourclient.com
+        v
+   +--------------------------------------------------------------+
+   |  .NET application (IIS or Kestrel)                           |
+   |                                                              |
+   |   your pages, your login  ...............  as today          |
+   |   /assistant/...   static files from frontend/dist (the UI)  |
+   |   /worklets/...    static file (microphone audio worklet)    |
+   |   /api/meta, /api/tts, /api/options/..., /api/activities,    |
+   |   /api/meetings..., /api/providers/health,                   |
+   |   /ws/voice, /ws/meeting   ---- YARP reverse proxy ----+     |
+   |                                                        |     |
+   |   background job / your services ---- HttpClient ---+  |     |
+   +-----------------------------------------------------|--|-----+
+                                                         |  |
+                                http://127.0.0.1:8000 (or private IP, never public)
+                                                         v  v
+   +--------------------------------------------------------------+
+   |  Python service (uvicorn, 1 worker)                          |
+   |   Whisper (in process)   Piper (in process)                  |
+   |   SQLite: activity.db, meetings.db   folders: uploads, wavs  |
+   +------------------------------|-------------------------------+
+                                  |  http://127.0.0.1:11434
+                                  v
+                            Ollama service (language model)
+
+Request examples
+  - User speaks to the form:  browser --WSS /ws/voice--> .NET (YARP) --WS--> Python
+  - User saves an activity:   browser --POST /api/activities--> .NET (YARP) --> Python
+  - Your .NET job imports activities:  .NET --GET /api/activities--> Python
+  - Your .NET page shows a meeting summary:  .NET --GET /api/meetings/{id}--> Python
+
+
+------------------------------------------------------------------------------------------
+2. CHOOSE A SERVER LAYOUT
+------------------------------------------------------------------------------------------
+
+Layout A: everything on one Windows Server (simplest, CPU only or one GPU)
+  - IIS hosts the .NET app. The Python service and Ollama run as Windows services on the
+    same machine. The .NET app calls http://127.0.0.1:8000.
+  - Good for a pilot or a small team. On a CPU-only server, use the small models:
+    WHISPER_MODEL=small (or base.en), OLLAMA_MODEL=qwen2.5:3b (or qwen2.5:1.5b).
+    Expect about 6-10 s per spoken sentence for the form. Ending a 1-hour meeting takes
+    about 1.5-3 minutes before the summary is ready (measured on a 4-core laptop CPU).
+
+Layout B: .NET on its server, AI on a separate Linux GPU server (recommended for production)
+  - The Python service and Ollama run on a Linux machine with an NVIDIA GPU, following
+    docs/DEPLOYMENT.md. The .NET server reaches it over a private network, for example
+    http://10.0.0.5:8000.
+  - Much faster (about 1-2 s per sentence, estimated) and it doesn't slow the .NET
+    server down.
+  - Sizing: docs/DEPLOYMENT.md section 1 (12 GB+ GPU memory, 32 GB+ RAM, 100 GB SSD).
+
+Both layouts use the same .NET code (section 5). Only the Python address differs.
+
+
+------------------------------------------------------------------------------------------
+3. HOST THE PYTHON SERVICE
+------------------------------------------------------------------------------------------
+
+3A. WINDOWS SERVER (Layout A)
+
+Everything below is free software. Paths assume C:\apps\activity-assistant for the code
+and D:\activity-data for data. Use any folders you like, but keep data on a drive with
+plenty of space: meeting audio is about 115 MB per hour.
+
+  1) Install the tools (once)
+     - Python 3.12 (64-bit) from python.org. Tick "Add python.exe to PATH".
+     - Git for Windows.
+     - Node.js 22 LTS. Only needed to build the UI; you can also build on a developer
+       machine and copy frontend/dist to the server.
+     - Ollama for Windows from ollama.com.
+     - NSSM (nssm.cc), a small free tool that runs a program as a Windows service.
+
+  2) Get the code
+       git clone <your repository URL> C:\apps\activity-assistant
+
+  3) Create the Python environment and install the backend
+       cd C:\apps\activity-assistant\backend
+       python -m venv .venv
+       .venv\Scripts\python -m pip install --upgrade pip
+       .venv\Scripts\pip install -r requirements.txt
+
+  4) Download the speech models (once; needs internet only this one time)
+       .venv\Scripts\python -m app.download_models small
+     ("small" for CPU. With an NVIDIA GPU use large-v3-turbo. The fastest on CPU is
+     base.en.) This downloads the Whisper model and the Piper voice into backend\models.
+
+  5) Ollama: download the language model and run it as a service
+       setx OLLAMA_MODELS "D:\activity-data\ollama-models" /M
+       ollama pull qwen2.5:3b
+     Ollama for Windows normally starts in the tray when someone logs in. On a server it
+     must run without anyone logged in. Remove it from the startup apps, then:
+       nssm install Ollama "C:\Users\<admin>\AppData\Local\Programs\Ollama\ollama.exe" serve
+       nssm set Ollama AppEnvironmentExtra OLLAMA_MODELS=D:\activity-data\ollama-models OLLAMA_NUM_PARALLEL=4
+       nssm set Ollama Start SERVICE_AUTO_START
+       nssm start Ollama
+     Check:  curl http://127.0.0.1:11434/api/tags   (it should list qwen2.5:3b)
+     Ollama listens on 127.0.0.1 only. Keep it that way.
+
+  6) Configure the Python service
+       copy C:\apps\activity-assistant\deploy\env.production.example C:\apps\activity-assistant\backend\.env
+     Edit backend\.env (section 8 explains each setting). At least:
+       ALLOWED_ORIGINS=https://app.yourclient.com     <- the address of your .NET site
+       DATABASE_PATH=D:\activity-data\activity.db
+       UPLOAD_DIR=D:\activity-data\uploads
+       MEETINGS_DATABASE_PATH=D:\activity-data\meetings.db
+       MEETINGS_DIR=D:\activity-data\meetings
+       WHISPER_MODEL=small
+       WHISPER_DEVICE=cpu
+       WHISPER_COMPUTE_TYPE=int8
+       OLLAMA_MODEL=qwen2.5:3b
+     Never commit .env to git.
+
+  7) Try it by hand first
+       cd C:\apps\activity-assistant\backend
+       .venv\Scripts\python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1
+     In another window:
+       curl http://127.0.0.1:8000/api/health              -> {"ok":true,"meetings_recording":0}
+       curl http://127.0.0.1:8000/api/providers/health    -> Whisper, Ollama, Piper all ok
+     Stop it with Ctrl+C.
+
+  8) Run it as a Windows service
+       nssm install ActivityAssistant "C:\apps\activity-assistant\backend\.venv\Scripts\python.exe" "-m uvicorn app.main:app --host 127.0.0.1 --port 8000 --workers 1"
+       nssm set ActivityAssistant AppDirectory "C:\apps\activity-assistant\backend"
+       nssm set ActivityAssistant AppEnvironmentExtra HF_HOME=C:\apps\activity-assistant\backend\models\.hf HF_HUB_OFFLINE=1
+       nssm set ActivityAssistant DependOnService Ollama
+       nssm set ActivityAssistant AppStdout D:\activity-data\logs\assistant.log
+       nssm set ActivityAssistant AppStderr D:\activity-data\logs\assistant.log
+       nssm set ActivityAssistant AppRotateFiles 1
+       nssm set ActivityAssistant AppRotateBytes 10485760
+       nssm set ActivityAssistant Start SERVICE_AUTO_START
+       mkdir D:\activity-data\logs
+       nssm start ActivityAssistant
+     The logs never contain audio or transcript text.
+
+  9) Firewall
+     --host 127.0.0.1 already makes port 8000 unreachable from other machines. Don't open
+     ports 8000 or 11434 in Windows Firewall. Only IIS (443) is public.
+
+  GPU on Windows (optional): install the NVIDIA driver, set WHISPER_DEVICE=cuda and
+  WHISPER_COMPUTE_TYPE=float16, and run
+    .venv\Scripts\pip install nvidia-cublas-cu12 "nvidia-cudnn-cu12==9.*"
+  Then add the folders that contain cublas64_12.dll and cudnn64_9.dll (inside
+  .venv\Lib\site-packages\nvidia\...\bin) to the SYSTEM PATH (System Properties >
+  Environment Variables), and restart the ActivityAssistant service.
+  Ollama uses the GPU by itself.
+
+3B. LINUX SERVER (Layout B)
+
+Follow docs/DEPLOYMENT.md, sections 1-9 and 11-16. The differences when a .NET app sits
+in front:
+
+  - Skip section 10 (Caddy). The .NET app is the public front door, so no web server or
+    domain is needed on the AI machine.
+  - Section 9 (systemd service): change the listen address from 127.0.0.1 to the AI
+    server's PRIVATE IP, so the .NET server can reach it:
+      ExecStart=.../uvicorn app.main:app --host 10.0.0.5 --port 8000 --workers 1
+  - Firewall: allow port 8000 ONLY from the .NET server:
+      ufw allow from <.NET server IP> to any port 8000 proto tcp
+    Never open 8000 to the internet. The service has no login.
+  - backend/.env: ALLOWED_ORIGINS=https://app.yourclient.com (the .NET site's address).
+  - The UI files (frontend/dist) must be on the .NET server, not the AI server. Build
+    them anywhere (section 4) and copy the folder over.
+
+
+------------------------------------------------------------------------------------------
+4. BUILD THE WEB UI FOR HOSTING INSIDE THE .NET APP
+------------------------------------------------------------------------------------------
+
+The UI is served by your .NET app under /assistant/. Build it with that base path:
+
+    cd frontend
+    npm ci
+    npx vite build --base=/assistant/
+
+Run this in Command Prompt or PowerShell. In Git Bash, write
+    MSYS_NO_PATHCONV=1 npx vite build --base=/assistant/
+because Git Bash otherwise rewrites "/assistant/" into "/Program Files/Git/assistant/"
+and the page would load blank. Check: frontend\dist\index.html must reference
+"/assistant/assets/...".
+
+The output is in frontend\dist:
+    index.html, assets\..., worklets\pcm-recorder.js
+
+Copy this folder to the .NET server, for example C:\apps\activity-assistant\frontend\dist.
+Rebuild and copy it again whenever the frontend code changes.
+
+Why a base path: it keeps the UI's files under /assistant/ so they can't collide with
+your app's own files. Three things stay at fixed root paths, and section 5 routes them:
+    /api/...  and  /ws/...     -> proxied to Python
+    /worklets/pcm-recorder.js  -> served from dist\worklets
+
+
+------------------------------------------------------------------------------------------
+5. THE .NET SIDE  (ASP.NET Core 8 or later)
+------------------------------------------------------------------------------------------
+
+5.1 PACKAGES
+    dotnet add package Yarp.ReverseProxy
+  YARP is Microsoft's free, open-source (MIT) reverse proxy. It forwards WebSockets too.
+  Nothing else is needed. HttpClient and System.Text.Json are part of .NET.
+
+5.2 appsettings.json
+  Add the following. Replace the Address with your Python address: 127.0.0.1 for
+  Layout A, the private IP for Layout B.
+
+  {
+    "VoiceAssistant": {
+      "BaseUrl": "http://127.0.0.1:8000/",
+      "DistPath": "C:\\apps\\activity-assistant\\frontend\\dist"
+    },
+    "ReverseProxy": {
+      "Routes": {
+        "va-meta":        { "ClusterId": "va", "AuthorizationPolicy": "default", "Match": { "Path": "/api/meta" } },
+        "va-providers":   { "ClusterId": "va", "AuthorizationPolicy": "default", "Match": { "Path": "/api/providers/health" } },
+        "va-tts":         { "ClusterId": "va", "AuthorizationPolicy": "default", "Match": { "Path": "/api/tts" } },
+        "va-options":     { "ClusterId": "va", "AuthorizationPolicy": "default", "Match": { "Path": "/api/options/{**rest}" } },
+        "va-activities":  { "ClusterId": "va", "AuthorizationPolicy": "default", "Match": { "Path": "/api/activities" } },
+        "va-meetings":    { "ClusterId": "va", "AuthorizationPolicy": "default", "Match": { "Path": "/api/meetings" } },
+        "va-meeting":     { "ClusterId": "va", "AuthorizationPolicy": "default", "Match": { "Path": "/api/meetings/{**rest}" } },
+        "va-ws-voice":    { "ClusterId": "va", "AuthorizationPolicy": "default", "Match": { "Path": "/ws/voice" } },
+        "va-ws-meeting":  { "ClusterId": "va", "AuthorizationPolicy": "default", "Match": { "Path": "/ws/meeting" } }
+      },
+      "Clusters": {
+        "va": {
+          "HttpRequest": { "ActivityTimeout": "00:15:00" },
+          "Destinations": { "python": { "Address": "http://127.0.0.1:8000/" } }
+        }
+      }
+    }
+  }
+
+  Notes
+  - "AuthorizationPolicy": "default" means only logged-in users of your .NET app get
+    through, using your existing login.
+  - ActivityTimeout is 15 minutes because a reply on a busy CPU server, or a long voice
+    session, can be quiet for longer than YARP's default of 100 seconds.
+  - /api/health is deliberately NOT proxied. Your .NET code calls it directly (5.6).
+  - If your .NET app already uses any of these paths (for example its own
+    /api/activities), the two collide. Rename yours, or see section 11 (item 6).
+
+5.3 Program.cs
+  Merge this into your existing Program.cs. Keep your own authentication setup.
+
+    using Microsoft.Extensions.FileProviders;
+
+    var builder = WebApplication.CreateBuilder(args);
+
+    // ... your existing services, including AddAuthentication(...) and AddAuthorization()
+
+    builder.Services.AddReverseProxy()
+        .LoadFromConfig(builder.Configuration.GetSection("ReverseProxy"));
+
+    builder.Services.AddHttpClient<VoiceAssistantClient>(c =>
+    {
+        c.BaseAddress = new Uri(builder.Configuration["VoiceAssistant:BaseUrl"]!);
+        c.Timeout = TimeSpan.FromSeconds(60);
+    });
+    builder.Services.AddHostedService<ActivityImportService>();   // section 5.7 (optional)
+
+    // Activities can carry 5 files of up to 25 MB each.
+    const long MaxUpload = 140L * 1024 * 1024;
+    builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = MaxUpload);
+    builder.Services.Configure<IISServerOptions>(o => o.MaxRequestBodySize = MaxUpload);   // only matters on IIS
+
+    var app = builder.Build();
+
+    // ... your existing middleware (UseHttpsRedirection, UseStaticFiles, UseRouting, ...)
+    app.UseAuthentication();
+    app.UseAuthorization();
+
+    var dist = builder.Configuration["VoiceAssistant:DistPath"]!;
+    // The assistant UI (built with --base=/assistant/) and its microphone worklet.
+    app.UseStaticFiles(new StaticFileOptions
+    {
+        FileProvider = new PhysicalFileProvider(dist),
+        RequestPath = "/assistant"
+    });
+    app.UseStaticFiles(new StaticFileOptions
+    {
+        FileProvider = new PhysicalFileProvider(Path.Combine(dist, "worklets")),
+        RequestPath = "/worklets"
+    });
+    // One endpoint: ASP.NET Core treats "/assistant" and "/assistant/" as the same route.
+    app.MapGet("/assistant", () => Results.File(Path.Combine(dist, "index.html"), "text/html"))
+       .RequireAuthorization();
+
+    app.MapReverseProxy();     // forwards the /api/... and /ws/... routes from appsettings.json
+
+    // ... your existing endpoints
+    app.Run();
+
+  The static files (scripts, styles) are served without a login check. They contain no
+  data. Every data request goes through the protected proxy routes.
+
+5.4 IIS SETTINGS (if the .NET app runs on IIS)
+  a) Turn on WebSockets in IIS. Without this, /ws/voice and /ws/meeting fail.
+       Server Manager > Add Roles and Features > Web Server (IIS) > Web Server >
+       Application Development > WebSocket Protocol
+     Or in PowerShell (as admin):
+       Install-WindowsFeature Web-WebSockets
+  b) Allow large uploads for activity files. In the site's web.config:
+       <configuration>
+         <system.webServer>
+           <security>
+             <requestFiltering>
+               <requestLimits maxAllowedContentLength="146800640" />
+             </requestFiltering>
+           </security>
+         </system.webServer>
+       </configuration>
+  c) Application pool: set "Idle Time-out" to 0, or at least well above an hour, and
+     turn off the overlapping recycle at fixed times during working hours. A recycle
+     drops open WebSockets. The recorder reconnects within 3 minutes and nothing is lost,
+     but there is no reason to cause it.
+  d) HTTPS with a real certificate on the site. Without HTTPS, browsers block the
+     microphone.
+
+5.5 SHOWING THE ASSISTANT IN YOUR .NET PAGES
+  Option 1, a link or menu item: send users to  /assistant/
+  Option 2, embedded in one of your pages (Razor view or any HTML page):
+
+    <iframe src="/assistant/"
+            allow="microphone; autoplay"
+            style="width:100%; height:90vh; border:0"
+            title="Voice assistant"></iframe>
+
+  The iframe has the same address as your app, so the microphone permission works. The
+  UI has two tabs: "Activity form" and "Meeting notes".
+
+5.6 CALLING THE PYTHON API FROM C#
+  The Python API returns snake_case JSON (created_at, recorded_s, action_items...).
+  .NET 8's JsonNamingPolicy.SnakeCaseLower maps it to normal C# property names.
+
+    using System.Net;
+    using System.Net.Http.Json;
+    using System.Text.Json;
+    using System.Text.Json.Serialization;
+
+    public sealed class VoiceAssistantClient(HttpClient http)
+    {
+        public static readonly JsonSerializerOptions Json = new()
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+            PropertyNameCaseInsensitive = true,
+            // Leave out nulls when sending: the Python side rejects "companies": null (it expects a list or nothing).
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        };
+
+        // Liveness, and how many meetings are being recorded right now (check before restarts).
+        public Task<AssistantHealth?> GetHealthAsync(CancellationToken ct = default) =>
+            http.GetFromJsonAsync<AssistantHealth>("api/health", Json, ct);
+
+        // Whisper / Ollama / Piper status (shape varies by provider: read it as JSON).
+        public Task<JsonElement> GetProvidersHealthAsync(CancellationToken ct = default) =>
+            http.GetFromJsonAsync<JsonElement>("api/providers/health", Json, ct);
+
+        // ---------------- meetings
+        public Task<List<MeetingListItem>?> ListMeetingsAsync(int limit = 50, CancellationToken ct = default) =>
+            http.GetFromJsonAsync<List<MeetingListItem>>($"api/meetings?limit={limit}", Json, ct);   // limit 1..200
+
+        public async Task<Meeting?> GetMeetingAsync(string id, CancellationToken ct = default)
+        {
+            using var r = await http.GetAsync($"api/meetings/{id}", ct);
+            if (r.StatusCode == HttpStatusCode.NotFound) return null;
+            r.EnsureSuccessStatusCode();
+            return await r.Content.ReadFromJsonAsync<Meeting>(Json, ct);
+        }
+
+        // (Re)write the summary from the saved transcript, e.g. after Ollama was down.
+        // Returns false if the meeting is still recording/transcribing/summarising or has no transcript.
+        public async Task<bool> SummarizeAsync(string id, CancellationToken ct = default)
+        {
+            using var r = await http.PostAsync($"api/meetings/{id}/summarize", null, ct);
+            if (r.StatusCode == HttpStatusCode.Conflict) return false;
+            r.EnsureSuccessStatusCode();   // 202 Accepted: poll GetMeetingAsync until Status is done/failed
+            return true;
+        }
+
+        public async Task<Stream?> GetMeetingAudioAsync(string id, CancellationToken ct = default)
+        {
+            var r = await http.GetAsync($"api/meetings/{id}/audio", HttpCompletionOption.ResponseHeadersRead, ct);
+            if (r.StatusCode == HttpStatusCode.NotFound) { r.Dispose(); return null; }
+            r.EnsureSuccessStatusCode();
+            return await r.Content.ReadAsStreamAsync(ct);     // audio/wav
+        }
+
+        public async Task DeleteMeetingAsync(string id, CancellationToken ct = default)
+        {
+            using var r = await http.DeleteAsync($"api/meetings/{id}", ct);
+            r.EnsureSuccessStatusCode();                       // 409 while it is still active
+        }
+
+        // ---------------- activities
+        public Task<List<SavedActivity>?> ListActivitiesAsync(int limit = 100, CancellationToken ct = default) =>
+            http.GetFromJsonAsync<List<SavedActivity>>($"api/activities?limit={limit}", Json, ct);   // newest first, limit 1..100
+
+        // Save an activity without the UI (e.g. from your own form). Multipart: "activity" = JSON, "files" = 0..5 files.
+        public async Task<SaveResult> CreateActivityAsync(ActivityCreate activity,
+            IEnumerable<(string FileName, Stream Content)>? files = null, CancellationToken ct = default)
+        {
+            using var form = new MultipartFormDataContent();
+            form.Add(new StringContent(JsonSerializer.Serialize(activity, Json)), "activity");
+            foreach (var (name, content) in files ?? [])
+                form.Add(new StreamContent(content), "files", name);
+            using var r = await http.PostAsync("api/activities", form, ct);
+            if (r.StatusCode == HttpStatusCode.UnprocessableEntity)
+                throw new InvalidOperationException(await r.Content.ReadAsStringAsync(ct));   // validation problems
+            r.EnsureSuccessStatusCode();
+            return (await r.Content.ReadFromJsonAsync<SaveResult>(Json, ct))!;
+        }
+
+        // Search the client / deal / company / research list the assistant matches names against.
+        public Task<List<Option>?> SearchOptionsAsync(string kind, string q, int limit = 10, CancellationToken ct = default) =>
+            http.GetFromJsonAsync<List<Option>>($"api/options/{kind}?q={Uri.EscapeDataString(q)}&limit={limit}", Json, ct);
+            // kind: clients | deals | companies | research
+    }
+
+  The data types (they mirror the JSON exactly):
+
+    public record AssistantHealth(bool Ok, int MeetingsRecording);
+
+    public record Option(string Id, string Label, string? Sublabel);
+
+    // ----- activities
+    public record SavedActivity(
+        string Id, DateTimeOffset CreatedAt,
+        Option? FundClient, bool CorporateAccess, Option? Deal,
+        string Date,            // "YYYY-MM-DD" or ""
+        string Time,            // "HH:MM" (24 h) or ""
+        string Topic, string ActivityFormat,
+        List<Option> Companies, List<Option> Research,
+        bool CcInternalTeam, string NotesHtml,   // notes as sanitised HTML
+        List<string> Files);                     // file names; the files are on the Python server (section 11)
+
+    public record ActivityCreate(
+        Option? FundClient = null, bool CorporateAccess = false, Option? Deal = null,
+        string Date = "", string Time = "", string Topic = "", string ActivityFormat = "",
+        List<Option>? Companies = null, List<Option>? Research = null,
+        bool CcInternalTeam = false, string NotesHtml = "", string Transcription = "");
+
+    public record SaveResult(bool Ok, string Id, List<string> Files);
+
+    // ----- meetings
+    // Status: recording | transcribing | summarizing | done | failed | interrupted
+    public record MeetingListItem(
+        string Id, string Title, DateTimeOffset CreatedAt, DateTimeOffset? EndedAt,
+        double RecordedS, string Status, string? EndReason, string? Error,
+        bool HasAudio, bool HasSummary, int SegmentCount, List<string> Warnings);
+
+    public record Meeting(
+        string Id, string Title, DateTimeOffset CreatedAt, DateTimeOffset? EndedAt,
+        double RecordedS, string Status, string? EndReason, string? Error,
+        bool HasAudio, List<string> Warnings,
+        List<Segment> Segments,          // the raw transcript, exactly as heard
+        MeetingSummary? Summary,         // null until written
+        int Pending, bool Live);
+
+    public record Segment(int Idx, double StartS, double EndS, string Text);
+
+    // Every statement lists the transcript lines (Segment.Idx) that support it.
+    public record Statement(string Text, List<int> Lines);
+    public record Topic(string Title, List<Statement> Points);
+    public record ActionItem(string Task, string? Owner, string? Deadline, string Status, List<int> Lines);
+        // Owner / Deadline null = "Not specified"; Status: Agreed | Requested | Open
+    public record CheckItem(string Section, string Text, string? Reason, string? Change);
+    public record SummaryCheck(int Kept, List<CheckItem> Removed, List<CheckItem> Changed);
+
+    public record MeetingSummary(
+        int Version, string Title, string Overview, string? Outcome,
+        List<Topic> Topics,              // B. key discussion points by topic
+        List<Statement> Decisions,       // C. confirmed decisions (empty = none recorded)
+        List<Statement> Proposals,       //    proposed, not confirmed
+        List<ActionItem> ActionItems,    // D. task / owner / deadline / status
+        List<Statement> Questions,       // E. pending questions
+        List<Statement> Notes,           // F. important notes
+        SummaryCheck Check,              // what the transcript check removed or changed
+        string Model, int Parts, double Seconds, bool Edited, List<string> Warnings);
+
+  Errors from the Python API:
+    404 = not found
+    409 = not possible right now (the meeting is still active, or there is no summary/transcript)
+    422 = invalid input. For activities, "detail" is either a text message (badly formed
+          JSON, e.g. a list sent as null) or {"problems":[...]} (values that failed the checks).
+    503 = an AI service is not running
+
+5.7 GETTING SAVED ACTIVITIES INTO THE .NET DATABASE
+  When a user presses "Review & Save" in the assistant, the activity is saved in the
+  Python service's activity.db. To keep your .NET database as the system of record,
+  import new activities regularly by their Id:
+
+    public sealed class ActivityImportService(IServiceScopeFactory scopes, ILogger<ActivityImportService> log)
+        : BackgroundService
+    {
+        protected override async Task ExecuteAsync(CancellationToken stop)
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMinutes(1));
+            do
+            {
+                try
+                {
+                    using var scope = scopes.CreateScope();
+                    var assistant = scope.ServiceProvider.GetRequiredService<VoiceAssistantClient>();
+                    var repo = scope.ServiceProvider.GetRequiredService<IActivityRepository>();   // your own data layer
+                    foreach (var a in await assistant.ListActivitiesAsync(100, stop) ?? [])
+                        if (!await repo.ExistsByExternalIdAsync(a.Id, stop))
+                            await repo.InsertFromAssistantAsync(a, stop);    // map the fields to your tables
+                }
+                catch (Exception e) when (e is not OperationCanceledException)
+                {
+                    log.LogWarning(e, "Activity import from the voice assistant failed; retrying next minute");
+                }
+            } while (await timer.WaitForNextTickAsync(stop));
+        }
+    }
+
+  - The list returns the newest 100 activities. Polling every minute covers up to 100
+    saves a minute.
+  - Option.Id values are the ids from the assistant's client/company/deal list. Once that
+    list is filled from your database (section 11, item 1), they are your own ids.
+
+5.8 MEETING NOTES IN THE .NET APP
+  - Users record, review and edit meetings in the assistant UI ("Meeting notes" tab).
+  - Your .NET code can list them (ListMeetingsAsync), read the transcript and summary
+    (GetMeetingAsync), download the audio, and attach the summary to your own records.
+  - Keep the raw transcript (Meeting.Segments) and the AI summary (Meeting.Summary)
+    separate in your UI, as the assistant does.
+  - Only treat a summary as final when Meeting.Status == "done". "failed" means the
+    transcript is saved but the summary is not: call SummarizeAsync to retry.
+
+
+------------------------------------------------------------------------------------------
+6. API REFERENCE (what the Python service offers)
+------------------------------------------------------------------------------------------
+
+REST  (JSON unless noted)
+  GET    /api/health                          {"ok":true,"meetings_recording":N}
+  GET    /api/providers/health                status of Whisper, Ollama, Piper
+  GET    /api/meta                            form settings for the UI
+  POST   /api/tts            {"text":"..."}   -> audio/wav (Piper voice)
+  GET    /api/options/{kind}?q=&limit=        kind = clients|deals|companies|research, limit 1-50
+  POST   /api/activities     multipart        "activity" = JSON (ActivityCreate), "files" = 0..5 files, 25 MB each
+  GET    /api/activities?limit=               saved activities, newest first, limit 1-100
+  GET    /api/meetings?limit=                 meeting list, newest first, limit 1-200
+  GET    /api/meetings/{id}                   one meeting: transcript, summary, status
+  POST   /api/meetings/{id}/summarize         202, writes the summary again in the background
+  PUT    /api/meetings/{id}/summary           save a summary corrected by hand
+  DELETE /api/meetings/{id}                   delete the meeting, its transcript and its audio
+  GET    /api/meetings/{id}/audio             audio/wav download
+  Meeting ids are 12 lowercase hex characters.
+
+WebSockets  (used by the browser UI; you don't need to implement them)
+  /ws/voice     voice form assistant. The protocol is described at the top of
+                backend/app/voice_ws.py
+  /ws/meeting   meeting recorder. The protocol is described at the top of
+                backend/app/meetings/recorder.py
+  Audio: 16 kHz mono 16-bit PCM in binary frames. Control messages are JSON text frames.
+  Origin check: a WebSocket whose browser Origin header is not in ALLOWED_ORIGINS is
+  refused (close code 1008). Through YARP, the Origin is your .NET site's address, so
+  ALLOWED_ORIGINS must contain exactly that, for example https://app.yourclient.com.
+  Server-to-server calls from .NET send no Origin header and are not affected.
+
+
+------------------------------------------------------------------------------------------
+7. SECURITY CHECKLIST
+------------------------------------------------------------------------------------------
+
+  [ ] The Python service listens on 127.0.0.1 (Layout A) or on a private IP that the
+      firewall opens to the .NET server only (Layout B). Port 8000 is never public.
+  [ ] Ollama listens on 127.0.0.1:11434 only (its default).
+  [ ] Every YARP route has "AuthorizationPolicy": "default", or a stricter policy.
+  [ ] ALLOWED_ORIGINS contains only your .NET site's https address.
+  [ ] The .NET site has HTTPS with a valid certificate.
+  [ ] backend\.env is readable only by the service account and is not in git.
+  [ ] The data folders (databases, uploads, meeting audio) are backed up, and readable
+      only by the service account. They contain client names, notes and recordings.
+  [ ] Decide who can see meetings. The Python service doesn't separate users: every user
+      who passes your login sees every meeting and activity. If that isn't acceptable,
+      see section 11, item 4.
+  [ ] Licence: the Piper voice (piper-tts) is GPL-3.0. It runs as part of the separate
+      Python service and your .NET code only talks to it over HTTP. Have your legal team
+      confirm this is fine for your client. Setting TTS_ENGINE=browser means Piper is not
+      used at all: the browser's own voice speaks instead.
+
+
+------------------------------------------------------------------------------------------
+8. CONFIGURATION REFERENCE  (backend\.env, full list in backend\.env.example)
+------------------------------------------------------------------------------------------
+
+  ALLOWED_ORIGINS          https address of the .NET site (comma-separated if several)
+  DATABASE_PATH            activity database file
+  UPLOAD_DIR               activity attachments folder
+  MEETINGS_DATABASE_PATH   meetings database file
+  MEETINGS_DIR             meeting audio folder (~115 MB per recorded hour)
+  WHISPER_MODEL            base.en | small | large-v3-turbo (GPU)
+  WHISPER_DEVICE           cpu | cuda
+  WHISPER_COMPUTE_TYPE     int8 (CPU) | float16 (GPU)
+  OLLAMA_BASE_URL          http://127.0.0.1:11434 (keep it local)
+  OLLAMA_MODEL             qwen2.5:1.5b | qwen2.5:3b (CPU) | qwen3:8b (GPU)
+  TTS_ENGINE               piper | browser
+  STRICT_VALIDATION        false = save values as typed; true = only values from the list
+  MAX_VOICE_SESSIONS       how many people can use the voice form at once
+  MAX_MEETING_SESSIONS     how many meetings can be recorded at once
+  MEETING_REMINDER_MINUTES 15: beep + "continue recording?" (recording never stops for it)
+  MEETING_MAX_MINUTES      480: safety cap for a forgotten recording
+  MEETING_RESUME_SECONDS   180: a dropped connection or a reload can resume within this
+  MEETING_KEEP_AUDIO       true | false (false = keep text only)
+  BARGE_IN_SENSITIVITY     off | low | normal | high (interrupting the spoken reply)
+  Restart the Python service after changing .env, when no meeting is recording.
+
+
+------------------------------------------------------------------------------------------
+9. GO-LIVE CHECKLIST
+------------------------------------------------------------------------------------------
+
+  1. On the server: curl http://127.0.0.1:8000/api/providers/health   -> all three ok
+  2. From a browser: log in to the .NET app, open https://app.yourclient.com/assistant/
+     - The page loads, and the microphone status says "allowed" after the browser asks.
+  3. Activity form: click "Fill by voice" and say
+       "I had a call with Rahul Sharma yesterday at 3 PM about the enterprise deal."
+     The fields fill in. Then press Review & Save. Check that your import job (5.7) picks
+     the activity up within a minute.
+  4. Meeting notes: record for 2 minutes with a decision and a task ("Anita, can you send
+     the report by Friday?"). End it: the summary shows sections A-F within a few minutes
+     (CPU) or a minute (GPU).
+  5. Disconnect test: during a recording, turn Wi-Fi off for 20 s and on again. It shows
+     "Reconnecting", then continues with no lines lost.
+  6. Logged out: open /assistant/ and /api/meetings in a private window. Both must ask
+     for a login or return 401. Never show data.
+  7. From another machine: http://<server>:8000 must NOT answer.
+  8. Phone: repeat 2-4 on Android Chrome and iPhone Safari, over HTTPS.
+  More manual checks: docs/TESTING.md.
+
+
+------------------------------------------------------------------------------------------
+10. TROUBLESHOOTING
+------------------------------------------------------------------------------------------
+
+  The /assistant/ page is blank, or its scripts return 404
+      The UI was built without --base=/assistant/ (section 4), or DistPath is wrong.
+  "Microphone access was blocked" / no microphone prompt
+      The site is not on HTTPS, or the iframe lacks allow="microphone".
+  The voice form or meeting never connects, or the WebSocket closes at once
+      - IIS: the WebSocket Protocol feature is not installed (5.4 a).
+      - Close code 1008: ALLOWED_ORIGINS doesn't contain the exact site address
+        (https, no trailing slash).
+      - A 401 on /ws/...: the user is not logged in to the .NET app.
+  Uploading an activity with files fails (413 / 404.13)
+      Raise the IIS and Kestrel upload limits (5.3 and 5.4 b).
+  The UI says "Could not reach the backend"
+      The Python service is down: check the ActivityAssistant service (Windows) or
+      journalctl -u activity-assistant (Linux), then /api/health.
+  Slow answers or slow summaries
+      CPU-only server: use smaller models (section 8) or move to Layout B with a GPU.
+      Ollama is shared by the form and meeting summaries, so a summary being written
+      delays form replies.
+  A meeting shows "Interrupted"
+      The Python service restarted during the recording. Open it and press Summarise.
+      Next time, check meetings_recording first (section 0, fact 3).
+  "No sound is coming from the microphone" during a meeting
+      The microphone is muted, unplugged or taken by another app. Recording continues as
+      silence and it reconnects when the microphone is back.
+
+
+------------------------------------------------------------------------------------------
+11. NOT BUILT YET: GAPS TO CLOSE FOR A FULL INTEGRATION
+------------------------------------------------------------------------------------------
+
+These are honest gaps in the current Python code. Each one is a small addition, and none
+needs a new paid dependency.
+
+  1. YOUR REAL CLIENTS, COMPANIES AND DEALS. The assistant matches spoken names against
+     its own list in activity.db (table "options"). Today that list is DEMO DATA from
+     backend/app/seed.py. The demo rows are added again at every start, and the list is
+     read only when the service starts. Until a sync endpoint exists, the workaround is:
+       - empty SEED_OPTIONS in backend/app/seed.py and delete the demo rows;
+       - have a .NET job write your records into the "options" table
+         (id TEXT, kind TEXT = clients|deals|companies|research, label TEXT,
+          sublabel TEXT, aliases TEXT = JSON array such as ["ABC"]) with
+         Microsoft.Data.Sqlite;
+       - restart the Python service, outside meeting times.
+     Better: a protected "replace the catalog" endpoint that reloads the list without a
+     restart. Not built yet.
+  2. ACTIVITY ATTACHMENTS. The files are stored on the Python server in
+     UPLOAD_DIR\<activity id>\. There is no endpoint to download them yet. In Layout A,
+     your .NET app can read that folder directly. In Layout B, a download endpoint is
+     needed.
+  3. SAVE DIRECTLY INTO .NET. Today the UI saves into the Python service and .NET
+     imports from it (5.7). If activities must go straight into the .NET database, the
+     save step can be changed to call a .NET endpoint instead.
+  4. PER-USER ACCESS. The Python service doesn't know who the user is, so everyone who
+     passes your login sees all meetings and activities. Restricting this needs YARP to
+     pass a user id header, and the Python service to store and filter by it.
+  5. IMPORT CURSOR. GET /api/activities has no "since" filter (it returns the newest
+     100). That is fine with frequent polling; a "since" parameter would make it exact.
+  6. PATH PREFIX. The UI calls /api/... and /ws/... at the root of the site. If those
+     paths collide with your .NET app's own routes, the UI needs a configurable prefix
+     (for example /assistant-api/...).
+  7. RESTART DURING A MEETING ends that recording (it is kept as "Interrupted").
+     Meetings can't move between server processes.
+
+
+------------------------------------------------------------------------------------------
+12. ALTERNATIVE LAYOUT WITHOUT A .NET REVERSE PROXY
+------------------------------------------------------------------------------------------
+
+If you would rather not proxy through .NET: host the assistant on its own subdomain with
+Caddy, exactly as in docs/DEPLOYMENT.md (https://assistant.yourclient.com), and embed it
+in your .NET pages with
+    <iframe src="https://assistant.yourclient.com/" allow="microphone; autoplay"></iframe>
+Then:
+  - ALLOWED_ORIGINS=https://assistant.yourclient.com (the iframe's own address).
+  - Build the UI WITHOUT --base. Caddy serves it at the root.
+  - Protecting it is now Caddy's job, because .NET is no longer in the path. Caddy's
+    basic_auth works but is awkward inside an iframe. A better option is Caddy's
+    forward_auth directive pointing at a .NET endpoint that checks your login cookie
+    (share the cookie across subdomains with Cookie.Domain = ".yourclient.com").
+  - Allow framing only by your app: in the Caddyfile header block add
+      Content-Security-Policy "frame-ancestors https://app.yourclient.com"
+  - Your .NET backend still calls the Python REST API server to server (5.6), over the
+    private network.
+This layout gives you two public addresses and two places to manage login, which is why
+the YARP layout (sections 1-5) is recommended.
