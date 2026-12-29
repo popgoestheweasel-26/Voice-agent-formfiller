@@ -1,0 +1,113 @@
+{
+  "_help": [
+    "Copy this file to data/crm_ids.json (or the path in CRM_ID_MAP) and put the CRM's number for each option.",
+    "clients: a fund client is {\"IdFrep\": \"7729\"}, a company executive {\"IdComprep\": \"1234\"}.",
+    "deals -> IdDeal, companies -> IdCompanies, research -> IdProducts. Leave null if there is none:",
+    "an activity using an option without a CRM id is held (not sent) until it is filled in.",
+    "The file is read again when it changes; then POST /api/crm/retry sends the held activities."
+  ],
+  "clients": {
+    "cli-001": {
+      "IdFrep": null
+    },
+    "cli-002": {
+      "IdFrep": null
+    },
+    "cli-003": {
+      "IdFrep": null
+    },
+    "cli-004": {
+      "IdFrep": null
+    },
+    "cli-005": {
+      "IdFrep": null
+    },
+    "cli-006": {
+      "IdComprep": null
+    },
+    "cli-007": {
+      "IdComprep": null
+    },
+    "cli-008": {
+      "IdComprep": null
+    },
+    "cli-009": {
+      "IdComprep": null
+    },
+    "cli-010": {
+      "IdComprep": null
+    },
+    "cli-011": {
+      "IdComprep": null
+    },
+    "cli-012": {
+      "IdComprep": null
+    }
+  },
+  "deals": {
+    "deal-001": null,
+    "deal-002": null,
+    "deal-003": null,
+    "deal-004": null,
+    "deal-005": null
+  },
+  "companies": {
+    "co-001": null,
+    "co-002": null,
+    "co-003": null,
+    "co-004": null,
+    "co-005": null,
+    "co-006": null,
+    "co-007": null,
+    "co-008": null,
+    "co-009": null,
+    "co-010": null,
+    "co-011": null,
+    "co-012": null
+  },
+  "research": {
+    "res-001": null,
+    "res-002": null,
+    "res-003": null,
+    "res-004": null,
+    "res-005": null,
+    "res-006": null
+  },
+  "_names": {
+    "cli-001": "ABC Capital (Fund Client)",
+    "cli-002": "ABC Capital Management (Fund Client)",
+    "cli-003": "Bluewater Asset Management (Fund Client)",
+    "cli-004": "Granite Peak Investors (Fund Client)",
+    "cli-005": "Northwind Pension Fund (Fund Client)",
+    "cli-006": "John Smith (Portfolio Manager, ABC Capital)",
+    "cli-007": "John Smith (CFO, Northwind Holdings)",
+    "cli-008": "Sarah Chen (CEO, Contoso Ltd)",
+    "cli-009": "Priya Patel (Analyst, Bluewater Asset Management)",
+    "cli-010": "Michael Brown (CFO, XYZ Finance)",
+    "cli-011": "Rahul Sharma (Director, ABC Technologies, Mumbai)",
+    "cli-012": "Rahul Sharma (VP Finance, Sunrise Capital, Delhi)",
+    "deal-001": "Contoso Ltd - Series C Placement (Open)",
+    "deal-002": "Northwind Holdings - IPO 2027 (Open)",
+    "deal-003": "XYZ Finance - Senior Bond Issue (Open)",
+    "deal-004": "ABC Capital - Block Trade (Closed)",
+    "deal-005": "ABC Technologies - Enterprise Software Deal (Open)",
+    "co-001": "ABC Capital (Asset Manager)",
+    "co-002": "XYZ Finance (Financial Services)",
+    "co-003": "XYZ Financial Group (Financial Services)",
+    "co-004": "Northwind Holdings (Industrials)",
+    "co-005": "Contoso Ltd (Technology)",
+    "co-006": "Fabrikam Inc (Consumer)",
+    "co-007": "Apple Inc (Technology)",
+    "co-008": "Microsoft Corp (Technology)",
+    "co-009": "HSBC Holdings plc (Banks)",
+    "co-010": "Barclays plc (Banks)",
+    "co-011": "ABC Technologies (Technology)",
+    "co-012": "Sunrise Capital (Asset Manager)",
+    "res-001": "Global Equity Research - 2027 Outlook (Published 2026-12-15)",
+    "res-002": "Equity Research - European Banks Update (Published 2026-11-28)",
+    "res-003": "Fixed Income Strategy Weekly (Published 2026-12-19)",
+    "res-004": "Technology Sector Deep Dive (Published 2026-10-02)",
+    "res-005": "Macro Monthly - December 2026 (Published 2026-12-01)",
+    "res-006": "ESG Ratings Review (Published 2026-09-12)"
+  }
+}

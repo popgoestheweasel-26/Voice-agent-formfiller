@@ -23,7 +23,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from ..catalog import STRONG, Catalog, Resolution, match_selected, resolve_named
 from ..datetime_parse import resolve_date, resolve_time
-from ..form_spec import ACTIVITY_FORMATS, FIELD_LABELS, FORMAT_SYNONYMS, TOPIC_MAX_CHARS
+from ..form_spec import ACTIVITY_FORMATS, FIELD_LABELS, TOPIC_MAX_CHARS, canonical_format, is_generic_meeting
 from ..notes import sanitize_notes
 from ..schemas import FormSnapshot, Option
 from ..validation import fingerprint, missing_required, validate_snapshot
@@ -129,11 +129,7 @@ def is_save_confirmation(words: str, after_save_prompt: bool) -> bool:
 
 
 def _match_format(value: str) -> str | None:
-    v = value.strip().lower()
-    for f in ACTIVITY_FORMATS:
-        if f.lower() == v:
-            return f
-    return FORMAT_SYNONYMS.get(v)
+    return canonical_format(value)
 
 
 def free_option(label: str) -> dict[str, Any]:
@@ -234,6 +230,10 @@ class ActionExecutor:
             fmt = _match_format(a.activity_format)
             if fmt:
                 proposed["activity_format"] = fmt
+            elif is_generic_meeting(a.activity_format):
+                # "meeting" is in person or online: never pick one, and never store it as free text
+                res.invalid.append({"field": "activity_format", "heard": a.activity_format,
+                                    "reason": "in person or online?"})
             elif not self.strict:
                 proposed["activity_format"] = " ".join(a.activity_format.split())
             else:

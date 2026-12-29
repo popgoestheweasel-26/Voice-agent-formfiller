@@ -4,15 +4,14 @@ and the separate meeting recorder (app/meetings)."""
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import re
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile, WebSocket
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, ValidationError
+from pydantic import BaseModel, Field
 
+from .activities import save_activity
 from .catalog import Catalog
 from .config import get_settings
 from .db import Database
@@ -22,11 +21,13 @@ from .providers.piper_tts import MAX_TTS_CHARS
 from .meetings.api import router as meetings_router
 from .meetings.recorder import finish_leftover_audio
 from .meetings.store import MeetingStore
+from .integration import events as integration_events
+from .integration.api import router as integration_router
+from .integration import crm, crm_clients, crm_config
+from .integration.store import IntegrationStore
+from .integration.webhooks import WebhookSender, config_problem
 from .providers.registry import Providers
 from .voice_ws import VoiceSession
-from .notes import sanitize_notes
-from .schemas import ActivityCreate, FormSnapshot, Option
-from .validation import validate_snapshot
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 settings = get_settings()
@@ -48,6 +49,8 @@ async def lifespan(app: FastAPI):
     app.state.live_meetings = {}
     app.state.meeting_jobs = {}
     app.state.summary_tasks = set()
+    start_integration(app)
+    start_crm(app)
     if settings.whisper_preload:
         # Load Whisper once, in the background, so the first utterance is not slow.
         async def preload() -> None:
@@ -68,6 +71,74 @@ async def lifespan(app: FastAPI):
     # marked "interrupted" with its transcript, the audio becomes a WAV, and it can be summarised.
     for m in list(app.state.live_meetings.values()):
         m.close_audio()
+    for task in app.state.integration_tasks:
+        task.cancel()
+    integration_events.configure(None)
+
+
+def start_integration(app: FastAPI) -> None:
+    """The channel for other applications (app/integration). Off unless API_KEYS or WEBHOOK_URL is set."""
+    log = logging.getLogger("integration")
+    app.state.integration = None
+    app.state.webhook_sender = None
+    app.state.integration_tasks = []
+    if not settings.api_keys and not settings.webhook_url:
+        integration_events.configure(None)
+        return
+    store = IntegrationStore(settings.database_path)
+    app.state.integration = store
+    sender = None
+    if settings.webhook_url:
+        problem = config_problem(settings.webhook_url, settings.webhook_secret)
+        if problem:
+            log.warning("webhooks are off: %s", problem)
+        else:
+            sender = WebhookSender(store, settings.webhook_url, settings.webhook_secret)
+            app.state.webhook_sender = sender
+            app.state.integration_tasks.append(asyncio.create_task(sender.run()))
+    integration_events.configure(store, deliver=sender is not None, wake=sender.wake if sender else None)
+
+    async def housekeeping() -> None:
+        while True:
+            try:
+                removed = await asyncio.to_thread(store.cleanup, settings.event_retention_days)
+                if removed:
+                    log.info("removed %d events older than %d days", removed, settings.event_retention_days)
+            except Exception:  # noqa: BLE001
+                log.exception("event cleanup failed")
+            await asyncio.sleep(24 * 3600)
+    app.state.integration_tasks.append(asyncio.create_task(housekeeping()))
+    log.info("integration channel on: %d API key(s), webhooks %s", len(settings.api_keys),
+             "on" if sender else "off")
+
+
+def start_crm(app: FastAPI) -> None:
+    """Company CRM (app/integration/crm.py). The sender always runs; it sends only while a CRM
+    address is set and sending is on (backend/.env, or the Configuration tab, which overrides it)."""
+    log = logging.getLogger("crm")
+    store = crm_config.CrmConfigStore(settings.crm_config_path, settings)
+    app.state.crm_config = store
+    sender = crm.CrmSender(settings.database_path, settings.upload_dir, settings, app.state.db.get_activity,
+                           store.current)
+    app.state.crm = sender
+    app.state.integration_tasks.append(asyncio.create_task(sender.run()))
+    # The CRM's own client list (crm_clients.py): loaded into the Fund Client list, refreshed.
+    app.state.crm_clients = crm_clients.ClientSourceStore(
+        settings.crm_config_path.with_name("crm_clients.json"), settings)
+    crm_config.rebuild_catalog(app.state)
+    sync = crm_clients.ClientSync(app.state.crm_clients, app.state.db, sender.headers, sender.ids,
+                                  lambda: crm_config.rebuild_catalog(app.state), settings.crm_timeout_s)
+    app.state.crm_client_sync = sync
+    app.state.integration_tasks.append(asyncio.create_task(sync.run()))
+    cfg = store.current()
+    if store.read_problem or cfg.problem():
+        if cfg.url or store.saved():
+            log.warning("not sending to the CRM: %s", store.read_problem or cfg.problem())
+        return
+    missing = [n for n, v in (("Bearer token", cfg.bearer_token), ("X-Api-Key", cfg.api_key),
+                               ("ClientAccessKey", cfg.client_access_key)) if not v]
+    log.info("sending saved activities to the CRM at %s%s", cfg.url,
+             f" (not set: {', '.join(missing)})" if missing else "")
 
 
 app = FastAPI(title="Activity Voice Assistant", lifespan=lifespan)
@@ -80,6 +151,9 @@ app.add_middleware(
 
 
 app.include_router(meetings_router)
+app.include_router(integration_router)
+app.include_router(crm.router)
+app.include_router(crm_config.router)
 
 
 def catalog() -> Catalog:
@@ -135,66 +209,17 @@ async def tts(body: SpeakRequest, request: Request) -> Response:
 
 @app.get("/api/options/{kind}")
 def search_options(kind: str, q: str = Query("", max_length=100), limit: int = Query(10, ge=1, le=50)) -> list[dict]:
+    """The screen's search boxes (type-ahead). The voice assistant resolves names separately,
+    with stricter matching (Catalog.search)."""
     if kind not in OPTION_KINDS:
         raise HTTPException(404, f"unknown option kind {kind}")
-    return [s.option.to_option().model_dump() for s in catalog().search(kind, q, limit)]
-
-
-def _safe_filename(name: str) -> str:
-    name = re.sub(r"[^A-Za-z0-9._ -]+", "_", name).strip(" .")
-    return name[:120] or "file"
+    return [o.to_option().model_dump() for o in catalog().type_ahead(kind, q, limit)]
 
 
 @app.post("/api/activities")
 async def create_activity(activity: str = Form(...), files: list[UploadFile] = File(default=[])) -> dict:
-    try:
-        data = ActivityCreate.model_validate(json.loads(activity))
-    except (json.JSONDecodeError, ValidationError) as e:
-        raise HTTPException(422, f"invalid activity: {e}") from e
-    if len(files) > MAX_FILES:
-        raise HTTPException(422, f"at most {MAX_FILES} files")
-
-    cat = catalog()
-
-    def canonical(o: Option | None, kind: str) -> Option | None:
-        """Catalog options are replaced by the server's copy; others are kept as given."""
-        if o is None:
-            return None
-        known = cat.get(o.id, kind)
-        return known.to_option() if known else Option(id=o.id[:80], label=o.label.strip()[:300], sublabel=o.sublabel)
-
-    snapshot = FormSnapshot(
-        fund_client=canonical(data.fund_client, "clients"),
-        corporate_access=data.corporate_access,
-        deal=canonical(data.deal, "deals"),
-        date=data.date,
-        time=data.time,
-        topic=data.topic.strip(),
-        activity_format=data.activity_format.strip(),
-        companies=[o for o in (canonical(c, "companies") for c in data.companies) if o],
-        research=[o for o in (canonical(r, "research") for r in data.research) if o],
-        cc_internal_team=data.cc_internal_team,
-        notes_html=sanitize_notes(data.notes_html),
-        files=[f.filename or "file" for f in files],
-    )
-    problems = validate_snapshot(snapshot, cat, settings.strict_validation)
-    if problems:
-        raise HTTPException(422, {"problems": problems})
-
-    contents: list[tuple[str, bytes]] = []
-    for f in files:
-        content = await f.read(MAX_FILE_BYTES + 1)
-        if len(content) > MAX_FILE_BYTES:
-            raise HTTPException(413, f"{f.filename} is larger than {MAX_FILE_BYTES // (1024 * 1024)} MB")
-        contents.append((_safe_filename(f.filename or "file"), content))
-
-    payload = snapshot.model_dump(exclude={"sources", "notes_text", "files"})
-    saved = app.state.db.save_activity(payload, data.transcription, [name for name, _ in contents])
-    folder = settings.upload_dir / saved["id"]
-    for name, content in contents:
-        folder.mkdir(parents=True, exist_ok=True)
-        (folder / name).write_bytes(content)
-    return {"ok": True, **saved, "files": [name for name, _ in contents]}
+    """Save from the web screen, after the user confirmed (app/activities.py)."""
+    return await save_activity(app.state, settings, activity, files, source="screen")
 
 
 @app.get("/api/activities")

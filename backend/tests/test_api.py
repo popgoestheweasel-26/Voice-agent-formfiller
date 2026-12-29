@@ -89,6 +89,26 @@ def test_barge_in_sensitivity_setting(monkeypatch):
         get_settings.cache_clear()
 
 
+def test_the_screen_gets_the_real_format_list_and_strict_mode_holds_to_it(strict, client):
+    formats = ["Call", "Email", "Meeting In-Person", "Meeting Online", "Model", "Bespoke"]
+    assert client.get("/api/meta").json()["activity_formats"] == formats
+    base = {"fund_client": {"id": "cli-001", "label": "ABC Capital"}, "topic": "Q1", "date": "2026-12-28", "time": "15:00"}
+    for fmt in formats:
+        r = client.post("/api/activities", data={"activity": json.dumps({**base, "activity_format": fmt})})
+        assert r.status_code == 200, (fmt, r.text)
+    for old in ("Meeting", "Video Call", "Roadshow"):
+        r = client.post("/api/activities", data={"activity": json.dumps({**base, "activity_format": old})})
+        assert r.status_code == 422 and "not an available option" in r.text
+
+
+def test_the_screen_search_matches_as_you_type(client):
+    r = client.get("/api/options/clients", params={"q": "mich"}).json()
+    assert [o["label"] for o in r] == ["Michael Brown"] and set(r[0]) == {"id", "label", "sublabel"}
+    assert len(client.get("/api/options/deals", params={"q": "", "limit": 50}).json()) == 5
+    assert client.get("/api/options/nope").status_code == 404
+    assert client.get("/api/options/deals", params={"limit": 51}).status_code == 422
+
+
 def test_meta_and_health(client):
     meta = client.get("/api/meta").json()
     assert meta["strict_validation"] is False and meta["tts_engine"] == "piper"   # no input restrictions by default

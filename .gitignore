@@ -8,3 +8,4 @@ backend/.env
 backend/data/
 *.tsbuildinfo
 backend/models/
+release/

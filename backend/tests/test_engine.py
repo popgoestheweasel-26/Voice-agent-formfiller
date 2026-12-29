@@ -239,9 +239,52 @@ async def test_guided_mode_asks_in_order_and_switches():
     assert "Who was the activity with" in eng.greeting().reply
     out = await eng.handle("It was with ABC Capital")
     assert browser.state.fund_client.id == "cli-001"
-    assert "call, a meeting" in out.reply
+    assert "a call, an email, a meeting in person or online" in out.reply
     out = await eng.handle("switch to continuous mode")
     assert browser.mode == "continuous" and "continuous" in out.reply
+
+
+# ------------------------------------------------------------- activity formats
+@pytest.mark.parametrize("said, fmt", [
+    ("I had a call with ABC Capital", "Call"),
+    ("I emailed ABC Capital", "Email"),
+    ("I met ABC Capital in person", "Meeting In-Person"),
+    ("Face to face with ABC Capital", "Meeting In-Person"),
+    ("I had a video call with ABC Capital", "Meeting Online"),
+    ("Teams meeting with ABC Capital", "Meeting Online"),
+    ("I sent ABC Capital the model update", "Model"),
+    ("Bespoke work for ABC Capital", "Bespoke"),
+])
+async def test_each_format_is_filled_from_the_words_that_name_it(said, fmt):
+    browser, eng = make(FakeLLM(blank(fund_client={"name": "ABC Capital", "qualifier": None})))
+    await eng.handle(said)
+    assert browser.state.activity_format == fmt and browser.state.sources["activity_format"] == "voice"
+
+
+@pytest.mark.parametrize("strict", [True, False])
+async def test_a_plain_meeting_is_not_guessed_the_assistant_asks_which_kind(strict):
+    # the model guesses a kind; the user only said "meeting"
+    llm = FakeLLM(blank(fund_client={"name": "ABC Capital", "qualifier": None}, activity_format="Meeting In-Person"))
+    browser, eng = make(llm, strict=strict)
+    out = await eng.handle("I had a meeting with ABC Capital")
+    assert browser.state.activity_format == "Call" and browser.state.sources["activity_format"] == "default"
+    assert "Was the meeting in person or online?" in out.reply
+    await eng.handle("Online")                 # the model has nothing more to say: rules fill it
+    assert browser.state.activity_format == "Meeting Online"
+
+
+@pytest.mark.parametrize("strict", [True, False])
+async def test_the_word_model_in_ordinary_talk_does_not_select_model(strict):
+    llm = FakeLLM(blank(fund_client={"name": "ABC Capital", "qualifier": None}, activity_format="Model"))
+    browser, eng = make(llm, strict=strict)
+    await eng.handle("I called ABC Capital about their business model")
+    assert browser.state.activity_format == "Call"
+
+
+async def test_a_written_meeting_is_never_stored_as_free_text():
+    browser, eng = make(FakeLLM(blank(activity_format="meeting")), strict=False)
+    await eng.handle("we met")
+    assert browser.state.activity_format == "Call" and browser.state.sources["activity_format"] == "default"
 
 
 async def test_relaxed_mode_keeps_unknown_names():
@@ -314,7 +357,7 @@ async def test_rule_backups_fill_what_the_model_left_out():
     browser, eng = make(FakeLLM(blank()))   # model returns nothing
     await eng.handle("Zoom with Bluewater today at 11 am.")
     s = browser.state
-    assert s.fund_client.id == "cli-003" and s.activity_format == "Video Call"
+    assert s.fund_client.id == "cli-003" and s.activity_format == "Meeting Online"
     assert (s.date, s.time) == ("2026-12-24", "11:00") and s.sources["date"] == "voice"
 
 

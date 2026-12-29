@@ -5,7 +5,10 @@ assistant.example.com {
 
 	# Temporary access control until the app has its own login (see docs/DEPLOYMENT.md, step 10).
 	# Create a hash with:  caddy hash-password
-	# basic_auth {
+	# The password is for people; other applications use /api/v1/ with their own API key
+	# (API_KEYS in backend/.env), so that path is left out of it.
+	# @people not path /api/v1/*
+	# basic_auth @people {
 	# 	teamuser $2a$14$REPLACE_WITH_HASH
 	# }
 

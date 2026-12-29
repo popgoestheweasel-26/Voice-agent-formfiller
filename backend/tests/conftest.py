@@ -1,11 +1,31 @@
 from __future__ import annotations
 
+import atexit
 import json
+import os
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
 import pytest
+
+# Tests never reach a real CRM or webhook receiver, whatever backend/.env says: blank the two
+# outgoing addresses before app.config reads .env (it does not override values already set).
+# Tests that need one set it themselves, pointing at a server on this computer.
+os.environ["CRM_URL"] = ""
+os.environ["WEBHOOK_URL"] = ""
+# Nor the values saved on the Configuration tab (data/crm_config.json, data/crm_ids.json), which
+# override .env, nor its password: they point at an empty folder of their own.
+_isolated = Path(tempfile.mkdtemp(prefix="crm-test-"))
+atexit.register(shutil.rmtree, _isolated, True)
+os.environ["CRM_CONFIG"] = str(_isolated / "crm_config.json")
+os.environ["CRM_ID_MAP"] = str(_isolated / "crm_ids.json")
+os.environ["CONFIG_PASSWORD"] = ""
+os.environ["CRM_CLIENTS_URL"] = ""
+os.environ["CRM_EXECS_URL"] = ""
+os.environ["CRM_CLIENTS_API_KEY"] = ""
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 

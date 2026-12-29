@@ -100,6 +100,29 @@ class Settings:
     meeting_live_summary: bool      # summarise finished parts while the meeting is still recorded
     meeting_llm_timeout_s: float
     max_meeting_sessions: int
+    # Integration channel for other applications (app/integration): /api/v1, events, webhooks.
+    # Off unless API_KEYS is set; webhooks only go to the one address configured here.
+    api_keys: dict[str, str]        # key -> name of the calling application
+    webhook_url: str                # "" = no webhooks (apps can still read /api/v1/events)
+    webhook_secret: str
+    event_retention_days: int
+    # Company CRM (app/integration/crm.py): every saved activity is sent to CRM_URL in the CRM's
+    # format, in the background, retried. Off unless CRM_URL is set.
+    crm_url: str
+    crm_client_access_key: str
+    crm_api_key: str
+    crm_reg_id: str
+    crm_bearer_token: str
+    crm_uuqid: str
+    crm_id_map: Path                # app option ids -> CRM ids (IdFrep, IdDeal, ...)
+    crm_is_potential: bool
+    crm_send_files: bool
+    crm_timeout_s: float
+    crm_config_path: Path           # values saved in the Configuration tab (override .env)
+    config_password: str            # CONFIG_PASSWORD: needed to open the Configuration tab (blank = open)
+    crm_clients_url: str            # the CRM's list of fund clients (app/integration/crm_clients.py)
+    crm_execs_url: str              # the CRM's list of company executives (same key)
+    crm_clients_api_key: str        # its own API key (both can be set on the Configuration tab instead)
 
 
 @lru_cache
@@ -111,6 +134,10 @@ def get_settings() -> Settings:
         length_scale = min(max(float(os.getenv("PIPER_LENGTH_SCALE", "1.0")), 0.5), 2.0)
     except ValueError:
         length_scale = 1.0
+    database_path = _path(os.getenv("DATABASE_PATH", "data/activity.db"))
+    # The files the Configuration tab writes live beside the database (a folder the service can
+    # write to on a server), unless they are given a place of their own.
+    data_dir = database_path.parent
     return Settings(
         whisper_model=os.getenv("WHISPER_MODEL", "small"),
         whisper_device=os.getenv("WHISPER_DEVICE", "auto"),
@@ -130,7 +157,7 @@ def get_settings() -> Settings:
         piper_length_scale=length_scale,
         piper_preload=_bool("PIPER_PRELOAD", True),
         allowed_origins=[o.strip() for o in origins.split(",") if o.strip()],
-        database_path=_path(os.getenv("DATABASE_PATH", "data/activity.db")),
+        database_path=database_path,
         upload_dir=_path(os.getenv("UPLOAD_DIR", "data/uploads")),
         # Default: no input restrictions (any text in every field; nothing blocks saving except
         # the file limit). STRICT_VALIDATION=true allows only list options and enforces
@@ -149,4 +176,42 @@ def get_settings() -> Settings:
         meeting_live_summary=_bool("MEETING_LIVE_SUMMARY", True),
         meeting_llm_timeout_s=_float("MEETING_LLM_TIMEOUT_S", 900.0),
         max_meeting_sessions=_int("MAX_MEETING_SESSIONS", 2),
+        api_keys=parse_api_keys(os.getenv("API_KEYS", "")),
+        webhook_url=os.getenv("WEBHOOK_URL", "").strip(),
+        webhook_secret=os.getenv("WEBHOOK_SECRET", "").strip(),
+        event_retention_days=max(_int("EVENT_RETENTION_DAYS", 30), 1),
+        crm_url=os.getenv("CRM_URL", "").strip(),
+        crm_client_access_key=os.getenv("CRM_CLIENT_ACCESS_KEY", "").strip(),
+        crm_api_key=os.getenv("CRM_API_KEY", "").strip(),
+        crm_reg_id=os.getenv("CRM_REG_ID", "").strip(),
+        crm_bearer_token=os.getenv("CRM_BEARER_TOKEN", "").strip(),
+        crm_uuqid=os.getenv("CRM_UUQID", "").strip(),
+        crm_id_map=_path(os.getenv("CRM_ID_MAP", "").strip() or str(data_dir / "crm_ids.json")),
+        crm_is_potential=_bool("CRM_IS_POTENTIAL", True),
+        crm_send_files=_bool("CRM_SEND_FILES", True),
+        crm_timeout_s=max(_float("CRM_TIMEOUT_S", 30.0), 1.0),
+        crm_config_path=_path(os.getenv("CRM_CONFIG", "").strip() or str(data_dir / "crm_config.json")),
+        config_password=os.getenv("CONFIG_PASSWORD", "").strip(),
+        crm_clients_url=os.getenv("CRM_CLIENTS_URL", "").strip(),
+        crm_execs_url=os.getenv("CRM_EXECS_URL", "").strip(),
+        crm_clients_api_key=os.getenv("CRM_CLIENTS_API_KEY", "").strip(),
     )
+
+
+MIN_API_KEY_LENGTH = 24
+
+
+def parse_api_keys(raw: str) -> dict[str, str]:
+    """API_KEYS=crm:k_abc...,reports:k_def...  ("name:key" pairs; a bare key is named app1, app2, ...).
+    Keys shorter than MIN_API_KEY_LENGTH characters are ignored: they would be guessable."""
+    keys: dict[str, str] = {}
+    for n, item in enumerate((i.strip() for i in raw.split(",")), start=1):
+        if not item:
+            continue
+        name, sep, key = item.partition(":")
+        if not sep:
+            name, key = f"app{n}", item
+        name, key = name.strip() or f"app{n}", key.strip()
+        if len(key) >= MIN_API_KEY_LENGTH:
+            keys[key] = name
+    return keys

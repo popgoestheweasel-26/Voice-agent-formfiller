@@ -150,6 +150,41 @@ class Catalog:
         scored.sort(key=lambda x: (-x.score, x.option.label))
         return scored[:limit]
 
+    def type_ahead(self, kind: str, query: str, limit: int = 20) -> list[CatalogOption]:
+        """The search box on the screen: options while the user types ("mich" finds Michael
+        Brown, "con" finds Contoso). Unlike search(), which the voice assistant uses to resolve
+        a spoken name and where a part of a word must never select anything, a partial word
+        matches here: this only lists options, and the person picks one."""
+        options = self._by_kind.get(kind, [])
+        q = normalize(query)
+        if not q:
+            return sorted(options, key=lambda o: o.label.lower())[:limit]
+        q_toks = q.split()
+        scored: list[tuple[float, CatalogOption]] = []
+        for o in options:
+            names = [normalize(o.label), *(normalize(a) for a in o.aliases)]
+            name_words = [w for n in names for w in n.split()]
+            desc_words = normalize(o.sublabel or "").split()
+            if q in names:
+                s = 1.0                                   # the whole name
+            elif any(n.startswith(q) for n in names):
+                s = 0.95                                  # the start of the name
+            elif all(any(w.startswith(t) for w in name_words) for t in q_toks):
+                s = 0.9                                   # the start of each word typed ("sar ch")
+            elif len(q) >= 3 and any(q in n for n in names):
+                s = 0.8                                   # inside the name
+            elif all(any(w.startswith(t) for w in name_words + desc_words) for t in q_toks):
+                s = 0.7                                   # with the description ("rahul mumbai")
+            elif len(q) >= 4:
+                s = max(score_text(query, m) for m in o.match_strings()) * 0.85   # a typo
+                if s < MIN_SCORE:
+                    continue
+            else:
+                continue
+            scored.append((s, o))
+        scored.sort(key=lambda x: (-x[0], x[1].label.lower()))
+        return [o for _, o in scored[:limit]]
+
     def resolve(self, kind: str, query: str) -> Resolution:
         scored = self.search(kind, query)
         return resolve_scored(scored)

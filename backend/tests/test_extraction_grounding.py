@@ -60,9 +60,38 @@ def test_dates_and_times_must_be_said():
 
 def test_format_must_be_said():
     assert g.grounded_format("Call", "I had a call with them")
-    assert g.grounded_format("Video Call", "we spoke on zoom")
-    assert not g.grounded_format("Meeting", "I had a call with them")
+    assert g.grounded_format("Meeting Online", "we spoke on zoom")
+    assert not g.grounded_format("Meeting In-Person", "I had a call with them")
     assert g.formats_mentioned("a conference call") == ["Call"]
+
+
+def test_formats_are_only_found_from_words_that_name_one():
+    found = g.formats_mentioned
+    assert found("we had a video call") == ["Meeting Online"]           # not a phone call
+    assert found("a zoom call and a phone call") == ["Call", "Meeting Online"]
+    assert found("met them in person") == ["Meeting In-Person"]
+    assert found("an online meeting") == ["Meeting Online"]
+    assert found("a client called Shadow Fund") == []                  # naming, not phoning
+    # "meeting" alone could be either kind: both, so no single one is ever taken from it
+    assert found("I had a meeting with them") == ["Meeting In-Person", "Meeting Online"]
+    assert g.meeting_kind_unclear("we met yesterday")
+    assert not g.meeting_kind_unclear("we met online yesterday")
+    assert not g.grounded_format("Meeting In-Person", "I had a meeting with them")
+    assert not g.grounded_format("Meeting Online", "I had a meeting with them")
+    # "model" only as the activity, not in ordinary talk
+    assert found("I sent them the model") == ["Model"]
+    assert found("we discussed their business model") == []
+    assert found("they want something bespoke") == ["Bespoke"]
+    assert found("I emailed the team") == ["Email"]
+
+
+def test_the_option_list_is_the_real_one():
+    from app.form_spec import ACTIVITY_FORMATS, canonical_format, is_generic_meeting
+    assert ACTIVITY_FORMATS == ["Call", "Email", "Meeting In-Person", "Meeting Online", "Model", "Bespoke"]
+    assert canonical_format("meeting online") == "Meeting Online"
+    assert canonical_format(" Video  Call ") == "Meeting Online"
+    assert canonical_format("in-person") == "Meeting In-Person"
+    assert canonical_format("Meeting") is None and is_generic_meeting("Meeting")
 
 
 def test_flags_need_explicit_words():

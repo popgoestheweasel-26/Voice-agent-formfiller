@@ -1,0 +1,306 @@
+ACTIVITY VOICE ASSISTANT - SERVER DEPLOYMENT PACKAGE
+=====================================================
+
+One server runs everything: speech to text (Whisper), understanding (Ollama), spoken replies
+(Piper), the web screen (Activity form by voice, Meeting notes) and the API other applications
+use. No cloud AI and no per-use cost. Users only need a browser on a laptop or phone.
+
+    Users' browsers ----https----+
+                                 +--> https://assistant.yourcompany.com  (Caddy, ports 443/80)
+    Your other apps ---https API-+         |-- /            web screen
+                                           |-- /api/...     API   (API.txt)
+                                           |-- /ws/...      live voice / meeting audio
+                                           +--> backend on 127.0.0.1:8000 --> Ollama on 127.0.0.1:11434
+
+In this package
+    START-HERE.txt          this guide
+    API.txt                 the API, for applications that use the server
+    VERSION.txt             package version
+    backend/                the Python service (settings, data and models are created on the server)
+    frontend/dist/          the web screen, ready to serve
+    deploy/windows/         install.ps1, check.ps1, backup.ps1, uninstall.ps1
+    deploy/install-linux.sh Linux installer
+    deploy/                 configuration used by the installers (Caddy, services, settings template)
+    docs/DEPLOYMENT.md      Linux details, sizing, monitoring, troubleshooting
+
+
+=====================================================================================================
+1. BEFORE YOU START
+=====================================================================================================
+
+Server
+                        With NVIDIA GPU (recommended)        CPU only (small team)
+  GPU                   12 GB+ memory                        none
+  CPU / RAM             8+ cores / 32 GB                     8 cores / 32 GB
+  Free disk             40 GB (+ ~115 MB per recorded hour)  25 GB (+ the same)
+  Models (automatic)    Whisper large-v3-turbo, qwen3:8b     Whisper small, qwen2.5:3b
+  Reply time            about 1-2 s per sentence (estimate)  about 6-10 s
+  System                Windows Server 2019+ / Windows 10+, or Ubuntu 24.04
+
+A name for the server, e.g. assistant.yourcompany.com, with a DNS record pointing to it.
+https is required: browsers only allow the microphone on https pages.
+  - Reachable from the internet (ports 80 and 443 open): a free certificate is obtained and
+    renewed automatically. Nothing else to do.
+  - Internal only (office network / VPN): ask IT for a certificate for that name (PEM files:
+    certificate and private key) and give them to the installer (-CertFile/-KeyFile, --cert/--key).
+Ports 80 and 443 must be free on the server (stop IIS or other web servers on them, or use
+another server).
+
+Internet is needed during installation (libraries and models). Afterwards the AI runs offline.
+
+
+=====================================================================================================
+2. WINDOWS SERVER
+=====================================================================================================
+
+W1. Install the prerequisites (once, as Administrator)
+    - Python 3.12 (64-bit): https://www.python.org/downloads/windows/
+      "Customize installation": tick "Install Python 3.12 for all users" and "Add python.exe to PATH".
+    - Ollama, for all users, in a fixed folder (OllamaSetup.exe from https://ollama.com/download/windows):
+          OllamaSetup.exe /DIR="C:\Program Files\Ollama"
+      Then quit the Ollama tray icon (right-click > Quit) and delete "Ollama" from the Startup folder
+      (Win+R, shell:startup): the installer runs Ollama as a Windows service instead.
+    - NSSM, which runs programs as Windows services (free): https://nssm.cc/download
+      Copy win64\nssm.exe to C:\Windows\System32.
+    - Caddy, the https web server (free): https://caddyserver.com/download, platform Windows amd64.
+      Save the downloaded file as C:\Program Files\Caddy\caddy.exe
+    - GPU servers only: the current NVIDIA driver; "nvidia-smi" in a command prompt must list the GPU.
+
+W2. Copy the package to the server and unblock it (PowerShell as Administrator)
+        Expand-Archive activity-assistant-<version>.zip -DestinationPath C:\Install
+        Get-ChildItem C:\Install -Recurse | Unblock-File
+        cd C:\Install\activity-assistant-<version>
+
+W3. Install
+        powershell -ExecutionPolicy Bypass -File .\deploy\windows\install.ps1 -Domain assistant.yourcompany.com
+
+    Internal server with a company certificate:
+        ... install.ps1 -Domain assistant.corp.local -CertFile C:\certs\assistant.crt -KeyFile C:\certs\assistant.key
+
+    It installs to C:\ActivityAssistant (data in C:\ActivityAssistant\data), detects the GPU,
+    picks and downloads the models, and creates three Windows services that start with Windows:
+        Ollama              the language model            127.0.0.1:11434
+        ActivityAssistant   the backend and API           127.0.0.1:8000
+        Caddy               https for the screen and API  ports 443 and 80 (firewall opened)
+    The first run takes 15-40 minutes, mostly downloads. Useful options:
+        -DataDir E:\AssistantData          activities, attachments, meetings, logs elsewhere
+        -Hardware cpu                      CPU models even if a GPU is present
+        -WhisperModel small -OllamaModel qwen2.5:3b     choose the models yourself
+        -ExtraOrigins https://crm.yourcompany.com       other sites whose pages call the API (API.txt)
+    All options: Get-Help .\deploy\windows\install.ps1 -Detailed
+
+W4. Check
+        powershell -ExecutionPolicy Bypass -File C:\ActivityAssistant\deploy\windows\check.ps1
+    Every line should say OK. Logs: C:\ActivityAssistant\data\logs (service.log, caddy.log, ollama.log)
+    Then open https://assistant.yourcompany.com from a laptop.
+
+W5. Protect access (before sharing the address)
+    The server has no user accounts. Until you add a login, protect it with one shared password:
+        cd "C:\Program Files\Caddy"
+        .\caddy.exe hash-password          (type the password twice; copy the $2a$... line)
+        notepad C:\ActivityAssistant\data\caddy\Caddyfile
+    Remove the "#" in front of the four lines from "@people" to "}", put your user name and the
+    copied hash in place of "teamuser $2a$14$REPLACE_WITH_HASH", save, then:
+        .\caddy.exe reload --config C:\ActivityAssistant\data\caddy\Caddyfile --adapter caddyfile
+    Test on an iPhone: some Safari versions do not send the password on the voice connection.
+    If voice does not connect there, use network restrictions (office network / VPN) instead.
+    The password covers everything except /api/v1/, which is for other applications and has
+    its own keys (step W7).
+
+W6. Backups (every night at 02:30, 14 days kept)
+        powershell -ExecutionPolicy Bypass -File C:\ActivityAssistant\deploy\windows\backup.ps1 -Destination E:\Backups\ActivityAssistant
+        powershell -ExecutionPolicy Bypass -File C:\ActivityAssistant\deploy\windows\backup.ps1 -Destination E:\Backups\ActivityAssistant -Register
+    The first line tests it once; the second schedules it. Use another disk and copy the backups
+    off the server regularly.
+
+W7. Connect other applications (optional; API.txt section 7)
+    Lets your other systems (CRM, reporting, ...) read and save activities, get every new
+    activity and meeting summary, and be told of them as they happen. Off until you do this.
+    a) Make one key per application (run it once per key, keep the output secret):
+        C:\ActivityAssistant\backend\.venv\Scripts\python.exe -c "import secrets; print('k_'+secrets.token_urlsafe(32))"
+    b) notepad C:\ActivityAssistant\backend\.env   and add, with your keys:
+        API_KEYS=crm:k_paste_the_first_key,reports:k_paste_the_second_key
+       To also push events to an application (a webhook), add its address and a shared secret
+       (make the secret the same way as a key, and give it to that application):
+        WEBHOOK_URL=https://crm.yourcompany.com/hooks/assistant
+        WEBHOOK_SECRET=paste_a_secret
+    c) Restart-Service ActivityAssistant      (ends meetings being recorded; do it when none are)
+    d) Test from the other application's server:
+        curl -H "X-API-Key: k_..." https://assistant.yourcompany.com/api/v1/health
+        curl -X POST -H "X-API-Key: k_..." https://assistant.yourcompany.com/api/v1/webhook/test
+       The first shows "ok":true and the key's name; the second sends a test event to
+       WEBHOOK_URL. deploy\integration\receiver_example.py is a ready test receiver.
+    The application's webhook address must be reachable from this server; https is strongly
+    advised (the secret proves who sent it, but with http anyone on the way can read it).
+
+W8. Send every activity to the company CRM (optional; API.txt section 8)
+    a) Protect the Configuration tab first: notepad C:\ActivityAssistant\backend\.env, set
+       CONFIG_PASSWORD=<a long password of your own>, then Restart-Service ActivityAssistant.
+    b) Open the app, tab Configuration, enter the password, and fill in CRM connection: the
+       address (ending /services/activities), ClientAccessKey, X-Api-Key, RegID, Bearer token
+       and UUQID; tick "Send every saved activity to the CRM" and Save connection.
+    c) CRM records: give each client, deal, company and research item its CRM number, or add
+       the CRM's records (a name and its number). Both apply at once.
+       In "Client lists from the CRM" the fund client and company exec addresses are filled in
+       from the CRM's address (…/services/fundreps and …/services/companyreps). Press Test: it
+       shows how many clients each one has. Then press "Save and load clients". The form's Fund
+       Client list is then both lists merged, every page read (API.txt 8.6). A separate key,
+       more addresses and the field settings are under "Advanced settings".
+    d) Save one test activity: the Sending list shows "sent" when the CRM accepted it, or what
+       it waits for (a CRM number, or a new token).
+    The CRM's login token expires. When it does, activities wait ("held"); save a new token on
+    the Configuration tab and they are sent again.
+    Instead of the tab, the same values can be typed into .env (the CRM_ lines) with the ids in
+    C:\ActivityAssistant\data\crm_ids.json (format: backend\crm_ids.example.json), then a restart.
+
+
+=====================================================================================================
+3. LINUX SERVER (Ubuntu 24.04)
+=====================================================================================================
+
+L1. GPU servers only: install the NVIDIA driver (docs/DEPLOYMENT.md step 3), reboot, check nvidia-smi.
+
+L2. Copy the package to the server and install
+        unzip activity-assistant-<version>.zip && cd activity-assistant-<version>
+        sudo bash deploy/install-linux.sh --domain assistant.yourcompany.com
+    Internal server with a company certificate:
+        sudo bash deploy/install-linux.sh --domain assistant.corp.local --cert assistant.crt --key assistant.key
+    It installs Ollama and Caddy (it asks first; --yes skips the questions), the backend as the
+    service activity-assistant, the firewall (SSH, 80, 443) and a nightly backup to
+    /var/backups/activity-assistant. Other options: sudo bash deploy/install-linux.sh --help
+
+L3. Check
+        curl -s http://127.0.0.1:8000/api/providers/health        -> "ready": true
+        journalctl -u activity-assistant -n 50
+    Then open https://assistant.yourcompany.com from a laptop.
+
+L4. Protect access (before sharing the address): as in W5, with
+        caddy hash-password
+        sudo nano /etc/caddy/Caddyfile          (uncomment the four lines from @people to }, paste the hash)
+        sudo systemctl reload caddy
+
+L5. Connect other applications (optional): as in W7, with
+        /opt/activity-assistant/backend/.venv/bin/python -c "import secrets; print('k_'+secrets.token_urlsafe(32))"
+        sudo nano /opt/activity-assistant/backend/.env
+        sudo systemctl restart activity-assistant
+
+L6. Send every activity to the company CRM (optional): set CONFIG_PASSWORD with
+        sudo nano /opt/activity-assistant/backend/.env
+        sudo systemctl restart activity-assistant
+    then as in W8 b) to d), on the Configuration tab. (By hand instead: the CRM_ lines in .env
+    and /var/lib/activity-assistant/crm_ids.json, format backend/crm_ids.example.json.)
+
+
+=====================================================================================================
+4. TEST BEFORE GIVING IT TO USERS
+=====================================================================================================
+
+  1. On a laptop, open https://assistant.yourcompany.com, click "Fill by voice", allow the
+     microphone. The panel should say "Private: everything runs on this computer".
+  2. Say: "I had a call with Rahul Sharma yesterday at 3 PM about the enterprise software deal."
+     It asks which Rahul Sharma; answer "The one from Mumbai", then "That's all", "Yes, save it".
+  3. Repeat on Android Chrome and iPhone Safari (tap the page once if no sound plays).
+  4. Meeting notes tab: record two minutes with a decision and a task ("Anita, can you send the
+     report by Friday?"), end it, and check the summary.
+  5. API: from another computer,
+        curl -u USER:PASSWORD https://assistant.yourcompany.com/api/activities?limit=1
+     shows the activity saved in step 2; without the password it says 401.
+  6. If you did W7 / L5: the two test commands there, then save an activity on the screen and
+     check it arrives (API.txt 7.4: GET /api/v1/events?after=0).
+  Note: the client/company lists the assistant matches names against are the built-in demo lists.
+
+
+=====================================================================================================
+5. UPDATING TO A NEW PACKAGE
+=====================================================================================================
+
+Extract the new package and run the installer again, without options; settings
+(backend\.env), the install options, the Caddyfile (with your password), data and models are kept.
+    Windows:  powershell -ExecutionPolicy Bypass -File .\deploy\windows\install.ps1
+    Linux:    sudo bash deploy/install-linux.sh
+A restart ends meetings that are being recorded (their transcript is kept and can be summarised),
+so the installer stops if a meeting is in progress. Update outside meeting hours, or add -Force
+(Windows) / --force (Linux).
+
+
+=====================================================================================================
+6. RESTORING FROM A BACKUP
+=====================================================================================================
+
+  Windows:  Stop-Service ActivityAssistant
+            copy activity-<date>.db  -> DATABASE_PATH in backend\.env (default C:\ActivityAssistant\data\activity.db)
+            copy meetings-<date>.db  -> MEETINGS_DATABASE_PATH       (default ...\data\meetings.db)
+            Expand-Archive uploads-<date>.zip -> UPLOAD_DIR          (default ...\data\uploads)
+            copy meeting-audio\*     -> MEETINGS_DIR                 (default ...\data\meetings)
+            Start-Service ActivityAssistant
+  Linux:    sudo systemctl stop activity-assistant; copy the files from /var/backups/activity-assistant
+            into /var/lib/activity-assistant the same way; sudo chown -R activity:activity /var/lib/activity-assistant;
+            sudo systemctl start activity-assistant
+
+
+=====================================================================================================
+7. REMOVING IT
+=====================================================================================================
+
+  Windows:  powershell -ExecutionPolicy Bypass -File C:\ActivityAssistant\deploy\windows\uninstall.ps1 -AlsoOllama
+            Removes the services, the firewall rule and the backup task. Delete C:\ActivityAssistant
+            yourself once the data is no longer needed.
+  Linux:    sudo systemctl disable --now activity-assistant caddy
+            sudo rm /etc/systemd/system/activity-assistant.service /etc/cron.d/activity-backup
+            The data stays in /var/lib/activity-assistant.
+
+
+=====================================================================================================
+8. WHEN SOMETHING DOES NOT WORK
+=====================================================================================================
+
+  Start with check.ps1 (Windows) or the commands in L3 (Linux).
+
+  The site does not open / certificate error    DNS must point to this server; ports 80 and 443
+                                                open (internet certificate) or -CertFile/--cert given
+                                                (internal). Read data\logs\caddy.log or
+                                                journalctl -u caddy.
+  Caddy service stops at once (Windows)         Something else uses port 80 or 443 (IIS?):
+                                                netstat -ano | findstr ":443"
+  No microphone prompt / "microphone blocked"   The page must be https; allow the microphone in
+                                                the browser's site settings.
+  "Connection to the backend was lost"          ALLOWED_ORIGINS in backend\.env must contain
+                                                https://<your domain> exactly. Restart the service
+                                                after changing it.
+  "Ollama is not running"                       The Ollama service must be running and the model
+                                                pulled (check.ps1 shows both).
+  Whisper runs on "cpu" on a GPU server         nvidia-smi must work; reinstall with -Hardware gpu / --gpu.
+  ActivityAssistant keeps restarting            data\logs\service.log (Windows),
+                                                journalctl -u activity-assistant (Linux)
+  Port 11434 already in use (Windows)           The Ollama tray app is still running (W1).
+  Replies slow                                  Normal on CPU (6-10 s). docs/DEPLOYMENT.md, sections 15-16.
+
+
+=====================================================================================================
+9. WHAT HAS BEEN TESTED
+=====================================================================================================
+
+  Before this package was made (Windows 10, no GPU), from this zip:
+    - install.ps1 -NoService into a new folder: Python environment, models, settings, Caddy
+      configuration; the installed server starting offline with Whisper, Ollama and Piper ready;
+    - a second run as an update, adding a company certificate: settings, data and the install
+      options kept;
+    - Caddy (2.11.9) running the configuration the installer wrote, over https with that
+      certificate: the screen, the API (including 40 MB of attachments), spoken replies, the voice
+      connection, and a real meeting recording with its transcript, summary and audio download;
+      requests from other sites refused;
+    - the password protection of step W5, done exactly as written: 401 without the password, for
+      the API and the live connections;
+    - check.ps1, and backup.ps1 producing working copies of the databases;
+    - install-linux.sh checked with ShellCheck;
+    - the channel for other applications (W7): keys, reading and saving (a repeated save with
+      the same Idempotency-Key saved once), the event list read by pull_example.py, and webhooks
+      to receiver_example.py with the signature checked: a forged request refused, and with the
+      receiver stopped the event waited and arrived by itself once it was back;
+    - with the W5 password on, behind Caddy: the screen, /api/... and the live connections need
+      the password, /api/v1/ works with only a key and refuses requests without one.
+  Not tested yet, so check them on your server:
+    - the Windows services part of install.ps1 (NSSM), and real certificates (Let's Encrypt or yours);
+    - install-linux.sh on a real Ubuntu server;
+    - GPU acceleration (no GPU was available);
+    - webhooks to your real application over the internet (tested on this computer only).

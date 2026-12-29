@@ -20,6 +20,8 @@ Only Caddy is reachable from the internet. Ollama and the backend listen on 127.
 
 The configuration files referred to below are in [`deploy/`](../deploy).
 
+**Quicker route:** the deployment package (`python deploy/package/make_package.py`, then its `START-HERE.txt`) contains [`deploy/install-linux.sh`](../deploy/install-linux.sh). That script runs steps 2 and 4–11 for you, with the screen pre-built, so the server needs no Node. For a Windows server, use [`deploy/windows/install.ps1`](../deploy/windows/install.ps1). The API for other applications is described in [`deploy/package/API.txt`](../deploy/package/API.txt).
+
 ---
 
 ## 1. Choose the server
@@ -177,9 +179,11 @@ Caddy obtains and renews the HTTPS certificate by itself. The DNS record from st
 
 ```bash
 caddy hash-password          # type a password, copy the $2a$... hash
-nano /etc/caddy/Caddyfile    # uncomment the basic_auth block, paste the hash
+nano /etc/caddy/Caddyfile    # uncomment the @people / basic_auth block, paste the hash
 systemctl reload caddy
 ```
+
+The password leaves out `/api/v1/`: that part is for other applications, which use their own API keys (`API_KEYS` in `backend/.env`; see `deploy/package/API.txt`, section 7).
 
 Test this on an iPhone: some Safari versions do not send the password with the voice connection. If the voice panel can't connect there, use an IP allowlist or a VPN such as Tailscale until a proper login (for example your company's SSO) is added.
 

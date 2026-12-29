@@ -11,17 +11,19 @@ interface Props {
   missing?: boolean;
   children: ReactNode;
   className?: string;
+  /** id of the control the label names; null when there is no single control. */
+  labelFor?: string | null;
 }
 
 /** Label + control wrapper: shows the required marker, a "filled by voice" badge with a
  *  flash animation, the assistant's manual-attention message, and missing-field state. */
-export function FieldShell({ field, label, required, aside, missing, children, className = "" }: Props) {
+export function FieldShell({ field, label, required, aside, missing, children, className = "", labelFor }: Props) {
   const filledAt = useFormStore((s) => s.voiceFilledAt[field]);
   const attention = useFormStore((s) => s.attention[field]);
   return (
     <div id={`field-${field}`} className={`scroll-mt-24 ${className}`}>
       <div className="mb-1 flex min-h-7 items-center justify-between gap-3">
-        <label className="flex items-center gap-2 text-[15px] font-semibold text-slate-900">
+        <label htmlFor={labelFor === null ? undefined : (labelFor ?? `input-${field}`)} className="flex items-center gap-2 text-[15px] font-semibold text-slate-900">
           <span>
             {label}
             {required && <span className="text-red-600">*</span>}

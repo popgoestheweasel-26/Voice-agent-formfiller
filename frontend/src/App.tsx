@@ -1,6 +1,7 @@
 import { CheckCircle2, ListChecks, X } from "lucide-react";
 import { useEffect, useState } from "react";
 import { ActivityForm } from "./components/ActivityForm";
+import { ConfigPanel } from "./components/ConfigPanel";
 import { MeetingNotes } from "./components/MeetingNotes";
 import { PanelErrorBoundary } from "./components/PanelErrorBoundary";
 import { ReviewDialog } from "./components/ReviewDialog";
@@ -20,7 +21,7 @@ export default function App() {
   const reviewOpen = useUiStore((s) => s.reviewOpen);
   const setReviewOpen = useUiStore((s) => s.setReviewOpen);
   const [reviewed, setReviewed] = useState(false);
-  const [tab, setTab] = useState<"activity" | "meetings">("activity");
+  const [tab, setTab] = useState<"activity" | "meetings" | "config">("activity");
   const recording = useMeeting(isRecording);
   const elapsed = useElapsed();
   const reminderOpen = useMeeting((s) => s.reminder !== null);
@@ -36,12 +37,12 @@ export default function App() {
   return (
     <div className="mx-auto max-w-6xl px-4 py-8 pb-32">
       <nav className="mb-4 flex items-center gap-1" aria-label="Sections">
-        {([["activity", "Activity form"], ["meetings", "Meeting notes"]] as const).map(([key, label]) => (
+        {([["activity", "Activity form"], ["meetings", "Meeting notes"], ["config", "Configuration"]] as const).map(([key, label]) => (
           <button
             key={key}
             onClick={() => setTab(key)}
             aria-current={tab === key ? "page" : undefined}
-            className={`rounded-md px-4 py-2 text-sm font-medium ${tab === key ? "bg-white text-slate-900 shadow-sm ring-1 ring-slate-200" : "text-slate-600 hover:bg-white/60"}`}
+            className={`whitespace-nowrap rounded-md px-3 py-2 text-sm font-medium sm:px-4 ${tab === key ? "bg-white text-slate-900 shadow-sm ring-1 ring-slate-200" : "text-slate-600 hover:bg-white/60"}`}
           >
             {label}
           </button>
@@ -58,7 +59,17 @@ export default function App() {
           </button>
         )}
       </nav>
-      {tab === "meetings" ? (
+      {tab === "config" ? (
+        <div className="rounded-lg bg-white shadow-sm ring-1 ring-slate-200">
+          <header className="border-b border-slate-200 px-7 py-5">
+            <h1 className="text-2xl font-semibold text-slate-900">Configuration</h1>
+            <p className="mt-1 text-sm text-slate-500">The company CRM: its connection values and the CRM numbers of the form's choices.</p>
+          </header>
+          <PanelErrorBoundary>
+            <ConfigPanel />
+          </PanelErrorBoundary>
+        </div>
+      ) : tab === "meetings" ? (
         <div className="rounded-lg bg-white shadow-sm ring-1 ring-slate-200">
           <header className="border-b border-slate-200 px-7 py-5">
             <h1 className="text-2xl font-semibold text-slate-900">Meeting notes</h1>

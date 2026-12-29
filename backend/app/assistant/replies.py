@@ -18,11 +18,13 @@ SPOKEN = {
     "cc_internal_team": "Cc Internal Team", "notes": "notes", "files": "files",
 }
 
+MEETING_KIND_QUESTION = "Was the meeting in person or online?"
+
 GUIDED_ORDER = ["fund_client", "activity_format", "topic", "datetime", "companies", "research", "notes"]
 
 GUIDED_QUESTIONS = {
     "fund_client": "Who was the activity with? Tell me the fund client or company executive.",
-    "activity_format": "Was it a call, a meeting, a video call, or something else?",
+    "activity_format": "Was it a call, an email, a meeting in person or online, a model, or bespoke?",
     "topic": "What was the topic?",
     "datetime": "Was it {when}, or a different date and time?",
     "companies": "Which companies were discussed? Say none if there were none.",
@@ -93,6 +95,8 @@ def describe_problems(res: UpdateResult) -> list[str]:
     for iv in res.invalid:
         if iv["field"] == "time" and "AM or PM" in (iv.get("reason") or ""):
             out.append(f"Was {iv['heard']} AM or PM?")
+        elif iv["field"] == "activity_format" and iv.get("reason") == "in person or online?":
+            out.append(MEETING_KIND_QUESTION)
         elif iv["field"] == "activity_format":
             out.append(f"{iv['heard']} isn't one of the activity formats, so I didn't change it.")
         else:

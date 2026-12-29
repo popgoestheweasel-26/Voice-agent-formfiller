@@ -12,7 +12,7 @@ from difflib import SequenceMatcher
 
 from ..catalog import core_tokens, normalize
 from ..datetime_parse import resolve_date, resolve_time
-from ..form_spec import ACTIVITY_FORMATS
+from ..form_spec import ACTIVITY_FORMATS, GENERIC_MEETING
 from datetime import date
 
 _STOP = {
@@ -23,15 +23,22 @@ _STOP = {
     "regarding", "re", "some", "any", "all", "very", "just", "into", "up", "out", "over", "next",
 }
 
+# Words that name exactly one format. A word that could mean two (a plain "meeting") is not
+# here: see GENERIC_MEETING. "model" alone is too common ("their business model"), so only
+# phrases that name the Model activity itself count.
 FORMAT_WORDS: dict[str, tuple[str, ...]] = {
-    "Call": ("call", "called", "phone", "phoned", "rang", "dialled", "dialed", "conference call"),
-    "Meeting": ("meeting", "met", "meet", "in person", "face to face", "visited"),
-    "Video Call": ("video", "zoom", "teams", "webex", "google meet", "video call"),
-    "Conference": ("conference",),
-    "Roadshow": ("roadshow", "road show"),
-    "Email": ("email", "e-mail", "emailed", "mail"),
-    "Event": ("event", "dinner", "seminar", "webinar"),
+    "Call": ("call", "called", "phone", "phoned", "rang", "dialled", "dialed", "phone call", "conference call"),
+    "Email": ("email", "e-mail", "emailed", "mail", "mailed"),
+    "Meeting In-Person": ("in person", "face to face", "visited", "office visit", "at their office",
+                          "at our office", "at his office", "at her office"),
+    "Meeting Online": ("online", "video", "video call", "zoom", "teams", "webex", "google meet", "virtual", "skype"),
+    "Model": ("the model", "a model", "our model", "model update", "model review", "model request",
+              "model activity", "format model", "format to model", "format is model"),
+    "Bespoke": ("bespoke",),
 }
+MEETING_KINDS = ("Meeting In-Person", "Meeting Online")
+# "a video call" / "a Zoom call" is an online meeting, not a phone call.
+_ONLINE_CALL = re.compile(r" (video|zoom|teams|webex|skype|online|virtual) calls? ")
 
 
 def words(text: str) -> list[str]:
@@ -106,15 +113,24 @@ def formats_mentioned(utterance: str) -> list[str]:
     text = f" {normalize(utterance)} "
     # "a client called Shadow Fund" names something; it is not a phone call.
     text = _NAMING.sub(" ", text)
+    text = _ONLINE_CALL.sub(r" \1 ", text)
     found = [f for f, ws in FORMAT_WORDS.items() if any(f" {normalize(w)} " in text for w in ws)]
-    # "conference call" is a call, not a conference
-    if "Call" in found and "Conference" in found and " conference call " in text:
-        found.remove("Conference")
+    # A plain "meeting" names both kinds, so a caller never gets a single one from it.
+    if not any(k in found for k in MEETING_KINDS) and any(f" {w} " in text for w in GENERIC_MEETING):
+        found += list(MEETING_KINDS)
     return found
+
+
+def meeting_kind_unclear(utterance: str) -> bool:
+    """The user said there was a meeting but not whether it was in person or online."""
+    found = formats_mentioned(utterance)
+    return all(k in found for k in MEETING_KINDS)
 
 
 def grounded_format(value: str, utterance: str) -> bool:
     fmt = next((f for f in ACTIVITY_FORMATS if f.lower() == value.strip().lower()), None)
+    if fmt in MEETING_KINDS and meeting_kind_unclear(utterance):
+        return False  # "meeting" alone does not say which kind
     return fmt is not None and fmt in formats_mentioned(utterance)
 
 

@@ -16,7 +16,7 @@ While it fills the form, the assistant stops listening (the panel shows "mic pau
 | Understanding | Ollama (`qwen2.5:3b`; `qwen3:8b` on a GPU server) | Free |
 | Speaking (text-to-speech) | Piper (`en_US-lessac-medium`) | Free |
 
-There are no API keys and no cloud services, and no internet is needed after the one-time model download. If a component fails, you see a clear error and the form stays as it was; nothing is ever sent elsewhere.
+There are no API keys and no cloud services, and no internet is needed after the one-time model download. If a component fails, you see a clear error and the form stays as it was; nothing is ever sent elsewhere. (The one exception is opt-in: if you connect other applications and set a webhook address, events go to that address. See [Connecting other applications](#connecting-other-applications).)
 
 ---
 
@@ -45,7 +45,7 @@ backend/
       replies.py         Template replies (no LLM needed to speak)
     catalog.py           Option lookup: exact / alias / fuzzy, qualifiers ("the one from Mumbai")
     datetime_parse.py    Rule-based dates and times ("yesterday", "3 PM")
-    form_spec.py         Field definitions; ACTIVITY_FORMATS beyond "Call" are placeholders
+    form_spec.py         Field definitions; ACTIVITY_FORMATS (the real Activity Format list)
     validation.py, notes.py, schemas.py, db.py, seed.py
   scripts/eval_llm.py    Benchmark Ollama models on 8 extraction cases
   models/                Whisper models + models/piper/ voices (downloaded, git-ignored)
@@ -55,7 +55,12 @@ backend/
       verify.py          Checks every summary statement against the transcript; removes unsupported ones
       store.py           Its own SQLite file (data/meetings.db) and audio folder (data/meetings/)
       api.py             /api/meetings REST endpoints + /ws/meeting
-  tests/                 220 pytest tests (+ fixtures/*.wav)
+    integration/         For other applications (off until API_KEYS is set):
+      api.py             /api/v1: API keys, activities, meetings, event list, idempotent saves
+      store.py           Events, webhook deliveries and idempotency keys (in the activity database)
+      webhooks.py        Signed webhook sender, retried with backoff for 24 h
+    activities.py        Saving an activity (one code path for the screen and /api/v1)
+  tests/                 234 pytest tests (+ fixtures/*.wav)
 frontend/
   src/
     voice/voiceSession.ts  WebSocket client, mic streaming, half-duplex + barge-in
@@ -251,6 +256,29 @@ Open the **Meeting notes** tab, optionally type a title, and press **Start recor
 
 With `qwen2.5:3b` the summaries read better, but each call takes about twice as long. The wait after a 1-hour meeting was 165 s.
 
+## Connecting other applications
+
+Other systems (a CRM, reporting, ...) can use the server through `/api/v1`. It is off until `API_KEYS` is set in `backend/.env`, and it sends nothing anywhere unless `WEBHOOK_URL` is set as well.
+
+- **API keys:** one per application (`API_KEYS=crm:k_...,reports:k_...`), sent as `X-API-Key` or `Authorization: Bearer`. The shared Caddy password does not apply to `/api/v1/`.
+- **Read and save:** activities and meeting notes. A save sent with an `Idempotency-Key` header is saved once, however often it is repeated.
+- **Event list:** `GET /api/v1/events?after=<seq>` returns everything since the last call: `activity.saved` (from the screen or an app), `meeting.summarized` and `meeting.summary_failed`. Nothing is missed, even after days offline.
+- **Webhooks:** each event is POSTed to `WEBHOOK_URL`, signed with HMAC-SHA256 (`WEBHOOK_SECRET`) and retried for 24 hours.
+
+Free examples, using only the Python standard library: [`deploy/integration/receiver_example.py`](deploy/integration/receiver_example.py) (checks the signature) and [`pull_example.py`](deploy/integration/pull_example.py). The full reference is [`deploy/package/API.txt`](deploy/package/API.txt), section 7. The tests are in `backend/tests/test_integration.py`.
+
+## Company CRM and the Configuration tab
+
+Each saved activity can also be sent to the company CRM, in the CRM's own JSON (`IdFrep`, `IdDeal`, `IdProducts`, ...). It is saved here first, then sent in the background and retried, so the screen never waits for the CRM.
+
+The **Configuration** tab, beside Meeting notes, holds everything this needs:
+- **CRM connection:** the address, ClientAccessKey, X-Api-Key, RegID, Bearer token, UUQID and on/off. Values saved there override the `CRM_*` lines of `backend/.env` and apply to the next request, without a restart. Secret values are never shown again, only their last 4 characters. When the token is a JWT, the tab shows when it expires.
+- **CRM records:** the CRM's number for each list option. New CRM records (a name and the CRM's number) can be added, and they appear in the form's lists at once. An activity whose client, deal, company or research has no number is held, not guessed. It is sent as soon as the number is saved.
+- **Client lists from the CRM:** the CRM lists fund clients and company execs at different addresses, with one API key. Add each address on the tab (up to 10, each marked Fund Client or Company Exec), or set `CRM_CLIENTS_URL` and `CRM_EXECS_URL`. The form's Fund Client list becomes all of them merged. Each client keeps its CRM number (sent as IdFrep or IdComprep), so no mapping is needed. A list in pages (`?pageIndex=1&pageSize=10&offset=1`) is read to its last page. "Test" shows what each address would bring and changes nothing. The lists are refreshed on a schedule. If one address fails, its clients from before are kept while the others update. The demo clients stay until the CRM's clients are loaded, then give way to them.
+- **Sending:** what was sent, what waits and why, and the exact JSON of each activity.
+
+Set `CONFIG_PASSWORD` in `backend/.env` on any shared server: without it, anyone who can open the app can change these values. The voice assistant has no access to the tab. The tab saves to `crm_config.json` and `crm_ids.json` beside the database. The reference is [`deploy/package/API.txt`](deploy/package/API.txt), section 8. The tests are in `backend/tests/test_crm.py` and `frontend/src/components/ConfigPanel.test.tsx`.
+
 ## 7. Hardware requirements and resource use
 
 | | Minimum | Recommended |
@@ -287,7 +315,7 @@ The provider only transcribes, fills the JSON schema or speaks. All decisions an
 ## 9. Tests
 
 ```bash
-cd backend && pytest -q            # 220 tests, ~40 s
+cd backend && pytest -q            # 234 tests, ~60 s
 cd frontend && npx vitest run      # 74 tests
 ```
 
@@ -333,7 +361,7 @@ Tests that need Ollama, a Whisper model or a Piper voice skip themselves when th
 - Local models occasionally miss a field. The rule backups catch common phrasings, the grounding step makes models drop values rather than invent them, and the review step catches gaps.
 - **Interrupting has been tested with simulated microphone levels, built from real Piper speech and several echo strengths and delays, not yet on real phones.** Try it on the devices your users have, and set `BARGE_IN_SENSITIVITY` to suit them.
 - **Piper (`piper-tts`) is GPL-3.0 licensed.** That's fine for internal use. If you distribute this app to others, check the licence implications, or set `TTS_ENGINE=browser` and remove `piper-tts`.
-- The catalogs (clients, companies, deals, research) are demo seed data. Activity formats other than "Call" are placeholders, since the original screenshot shows only "Call". Replace both in `seed.py` and `form_spec.py`.
+- The catalogs (clients, companies, deals, research) are demo seed data. Replace them in `seed.py`. The Activity Format list (Call, Email, Meeting In-Person, Meeting Online, Model, Bespoke) is the real one, in `form_spec.py`. By voice, a plain "meeting" does not say which kind, so the assistant asks "in person or online?". "Model" is recognised only in phrases such as "the model" or "model update", because a bare "model" also comes up in ordinary talk ("their business model").
 - English is tuned and tested. Other languages work through Whisper, and Piper has voices for many languages, but the rule-based date and confirmation parsing is English-only.
 - File uploads are manual only. The assistant never attaches files.
 - **Meeting notes don't tell speakers apart.** The transcript is one stream of text without names, and the summary uses names only when people say them ("Anita, can you…"). Unbroken speech with no pause is cut at 28 s, which can garble one word at the cut.

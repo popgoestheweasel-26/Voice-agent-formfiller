@@ -12,8 +12,8 @@ export async function fetchMeta(): Promise<Meta> {
   return r.json();
 }
 
-export async function searchOptions(kind: OptionKind, q: string, signal?: AbortSignal): Promise<Option[]> {
-  const r = await fetch(`/api/options/${kind}?q=${encodeURIComponent(q)}&limit=10`, { signal });
+export async function searchOptions(kind: OptionKind, q: string, signal?: AbortSignal, limit = 20): Promise<Option[]> {
+  const r = await fetch(`/api/options/${kind}?q=${encodeURIComponent(q)}&limit=${limit}`, { signal });
   if (!r.ok) throw new Error(`search: ${r.status}`);
   return r.json();
 }

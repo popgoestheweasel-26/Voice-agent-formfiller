@@ -60,3 +60,32 @@ def test_name_hints_for_speech_recognition(catalog):
     assert " - " not in hint                          # "ABC Capital - Block Trade" -> "ABC Capital"
     assert hint.count("ABC Capital,") <= 1            # no duplicates
     assert len(catalog.name_hints(max_chars=60)) <= 60  # capped for Whisper's prompt limit
+
+
+
+# ------------------------------------------------------------------ type-ahead (the screen)
+def labels(catalog, kind, q, limit=20):
+    return [o.label for o in catalog.type_ahead(kind, q, limit)]
+
+
+def test_type_ahead_finds_what_is_typed_partway(catalog):
+    assert labels(catalog, "clients", "mich") == ["Michael Brown"]
+    assert labels(catalog, "deals", "con") == ["Contoso Ltd - Series C Placement"]
+    assert labels(catalog, "deals", "north") == ["Northwind Holdings - IPO 2027"]
+    assert labels(catalog, "companies", "ap")[0] == "Apple Inc"
+    assert labels(catalog, "clients", "sar ch") == ["Sarah Chen"]           # the start of each word
+    assert labels(catalog, "clients", "rahul mum") == ["Rahul Sharma"]       # with the description
+    assert labels(catalog, "clients", "capitl")[:2] == ["ABC Capital", "ABC Capital Management"]   # a typo
+    assert labels(catalog, "clients", "zzz") == []
+
+
+def test_type_ahead_lists_everything_in_order_before_anything_is_typed(catalog):
+    deals = labels(catalog, "deals", "")
+    assert deals == sorted(deals, key=str.lower) and len(deals) == 5
+    assert len(catalog.type_ahead("clients", "", 3)) == 3
+
+
+def test_partial_words_still_never_resolve_a_spoken_name(catalog):
+    # what the voice assistant uses is unchanged: part of a word is not a match
+    assert catalog.resolve("clients", "mich").status == "not_found"
+    assert catalog.resolve("deals", "con").status == "not_found"

@@ -6,7 +6,8 @@
 }
 
 .field-input {
-  @apply w-full border-0 border-b border-slate-300 bg-transparent px-2.5 py-2 text-[15px] text-slate-900 outline-none placeholder:text-slate-400 focus:border-slate-700;
+  /* 16px on phones: iOS Safari zooms into any field with smaller text when it is tapped. */
+  @apply w-full border-0 border-b border-slate-300 bg-transparent px-2.5 py-2 text-base text-slate-900 outline-none placeholder:text-slate-400 focus:border-slate-700 md:text-[15px];
 }
 
 /* A field just filled by voice: violet glow that fades out. */

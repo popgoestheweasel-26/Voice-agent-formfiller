@@ -23,11 +23,11 @@ describe("applyPatch", () => {
     const r = applyPatch(base(), {
       fund_client: { id: "cli-001", label: "ABC Capital" },
       time: "15:00",
-      activity_format: "Meeting",
+      activity_format: "Meeting Online",
     });
     expect(r.values.fundClient?.id).toBe("cli-001");
     expect(r.values.time).toBe("15:00");
-    expect(r.values.activityFormat).toBe("Meeting");
+    expect(r.values.activityFormat).toBe("Meeting Online");
     expect(r.values.topic).toBe("Existing topic");
     expect(r.values.date).toBe("2026-12-23");
     expect(r.values.ccInternalTeam).toBe(true);

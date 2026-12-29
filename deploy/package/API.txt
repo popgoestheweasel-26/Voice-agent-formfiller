@@ -1,0 +1,455 @@
+ACTIVITY VOICE ASSISTANT - SERVER API
+======================================
+
+Everything the web screen does goes through this API (sections 2-5). Other applications use
+their own part of it, /api/v1 (section 7): an API key per application, a list of everything that
+happened to catch up from, duplicate-proof saves, and webhooks that push each event to your
+application as it happens.
+
+Base address:   https://<your domain>        e.g. https://assistant.yourcompany.com
+Format:         JSON, field names in snake_case, UTF-8
+Dates / times:  "date" is "YYYY-MM-DD", "time" is "HH:MM" (24 h); either may be "" (not given).
+                created_at / ended_at are ISO 8601 with time zone (UTC).
+Machine-readable description (OpenAPI), on the server itself only:
+                http://127.0.0.1:8000/openapi.json   and the interactive page http://127.0.0.1:8000/docs
+
+
+-----------------------------------------------------------------------------------------------
+1. ACCESS
+-----------------------------------------------------------------------------------------------
+
+The server has no user accounts of its own. Two kinds of access:
+  - People (the web screen, /api/..., /ws/...): protected in front of the server by Caddy
+    (START-HERE.txt, steps W5 / L4) with a shared password, or by allowing only your office
+    network / VPN addresses.
+  - Applications (/api/v1/...): an API key each, checked by the server itself (section 7). The
+    shared password does not apply there, so an application needs only its key.
+
+Browser pages on OTHER sites that call this API (fetch from https://crm.yourcompany.com) must be
+listed in ALLOWED_ORIGINS (install option -ExtraOrigins / --extra-origins). With the password
+option on, browsers cannot make such cross-site calls; call the API from your server instead.
+Server-to-server calls send no Origin header and need no ALLOWED_ORIGINS entry.
+
+Only /api/... and /ws/... are reachable from outside; the backend itself listens on 127.0.0.1.
+
+
+-----------------------------------------------------------------------------------------------
+2. HEALTH
+-----------------------------------------------------------------------------------------------
+
+GET /api/health
+    {"ok": true, "meetings_recording": 0}
+    For uptime monitors. meetings_recording > 0: do not restart now (a restart ends them).
+
+GET /api/providers/health
+    {"ready": true,
+     "speech": {"provider": "whisper-local", "ok": true, "detail": "loaded", "model": "small", "device": "cpu", "loaded": true},
+     "llm":    {"provider": "ollama", "ok": true, "detail": "ready", "base_url": "http://127.0.0.1:11434", "model": "qwen2.5:3b"},
+     "tts":    {"provider": "piper", "ok": true, "detail": "loaded", "model": "en_US-lessac-medium", "loaded": true}}
+    ready = false: voice filling is not available (the form still works by hand); "detail" says why.
+
+GET /api/meta
+    Form settings the screen uses: activity_formats (list of names), required_fields,
+    field_labels, max_files (5), max_file_bytes (26214400 = 25 MB), strict_validation,
+    tts_engine, barge_in, meeting {reminder_s, max_s, resume_s, keep_audio}.
+
+
+-----------------------------------------------------------------------------------------------
+3. ACTIVITIES
+-----------------------------------------------------------------------------------------------
+
+GET /api/activities?limit=20                      limit 1-100, newest first
+    [ {
+        "id": "3a6800b13bcb",
+        "created_at": "2026-12-28T08:08:19.083824+00:00",
+        "fund_client": {"id": "cli-001", "label": "ABC Capital", "sublabel": "Fund Client"},   or null
+        "corporate_access": false,
+        "deal": null,                                   or {"id", "label", "sublabel"}
+        "date": "2026-12-28",
+        "time": "15:00",
+        "topic": "Q1 plan",
+        "activity_format": "Call",
+        "companies": [{"id": "x1", "label": "Contoso Ltd", "sublabel": null}],
+        "research": [],
+        "cc_internal_team": false,
+        "notes_html": "<p>Hi</p>",                      sanitised HTML
+        "files": []                                     names of the attached files
+    } ]
+    To copy activities into another system: call this every minute or so with limit=100 and
+    skip the ids you already have. (There is no "changed since" filter.)
+
+POST /api/activities                              multipart/form-data
+    field "activity": JSON text with any of
+        fund_client, corporate_access, deal, date, time, topic, activity_format, companies,
+        research, cc_internal_team, notes_html, transcription
+      Leave out what you do not have. companies / research are lists: send [] or leave them out,
+      never null. An option is {"id": "...", "label": "...", "sublabel": "..." or null}.
+    field "files": 0-5 files, at most 25 MB each
+    -> 200 {"ok": true, "id": "48e4e59dc934", "created_at": "...", "files": ["a.pdf"]}
+    Example:
+        curl -u apiuser:PASSWORD https://assistant.yourcompany.com/api/activities \
+             -F 'activity={"fund_client":{"id":"cli-001","label":"ABC Capital"},"date":"2026-12-28","time":"15:00","topic":"Q1 plan","activity_format":"Call"}' \
+             -F files=@minutes.pdf
+    Attached files are stored on the server in <UPLOAD_DIR>/<activity id>/ (default data\uploads);
+    there is no download endpoint.
+
+GET /api/options/{kind}?q=rahul&limit=10           kind: clients | deals | companies | research
+    [{"id": "cli-011", "label": "Rahul Sharma", "sublabel": "Director, ABC Technologies, Mumbai"}, ...]
+    limit 1-50. The list the assistant matches spoken names against (built into this version).
+
+POST /api/tts                                     {"text": "Hello"}  (1-1000 characters)
+    -> audio/wav: the assistant's voice (Piper). 503 when Piper is off (TTS_ENGINE=browser).
+    A browser page must send an allowed Origin.
+
+
+-----------------------------------------------------------------------------------------------
+4. MEETING NOTES
+-----------------------------------------------------------------------------------------------
+
+GET /api/meetings?limit=50                        limit 1-200, newest first
+    [ {"id": "75e10c192d07", "title": "Product Sync Meeting",
+       "created_at": "...", "ended_at": "..." or null, "recorded_s": 213.86,
+       "status": "done", "end_reason": "stopped", "error": null,
+       "has_audio": true, "has_summary": true, "segment_count": 45, "warnings": []} ]
+    status: recording | transcribing | summarizing | done | failed | interrupted
+    end_reason: stopped | max_length | disconnected | null
+
+GET /api/meetings/{id}
+    The same fields, plus:
+      "segments": [{"idx": 0, "start_s": 0.2, "end_s": 5.73, "text": "Good morning everyone, ..."}]
+                  the transcript exactly as heard (no speaker names)
+      "summary":  null until written, else
+        {"version": 2, "title": "...", "overview": "...", "outcome": "..." or null,
+         "topics":       [{"title": "Release Date", "points": [{"text": "...", "lines": [1]}]}],
+         "decisions":    [{"text": "...", "lines": [8, 9]}],      confirmed in the meeting
+         "proposals":    [{"text": "...", "lines": [...]}],       suggested, not confirmed
+         "action_items": [{"task": "Update the pricing page by Friday.", "owner": "Vikram" or null,
+                           "deadline": "Friday" or null, "status": "Agreed" | "Requested" | "Open",
+                           "lines": [8, 9]}],
+         "questions":    [{"text": "...", "lines": [...]}],       still open
+         "notes":        [{"text": "...", "lines": [...]}],
+         "check": {"kept": 11, "removed": [{"section", "text", "reason"}], "changed": [...]},
+         "model": "qwen2.5:3b", "parts": 1, "seconds": 41.2, "edited": false, "warnings": []}
+        "lines" are segment idx numbers: the transcript lines that support each statement.
+        owner / deadline null means not said in the meeting (nothing is guessed).
+      "pending": windows still being transcribed, "live": true while recording
+    404 if unknown.
+
+POST /api/meetings/{id}/summarize                 -> 202 {"ok": true, "status": "summarizing"}
+    Writes the summary again from the saved transcript (e.g. after Ollama was down).
+    Poll GET /api/meetings/{id} until status is done or failed.
+    409 while still recording/transcribing/summarizing, or if there is no transcript.
+
+PUT /api/meetings/{id}/summary                    a summary corrected by hand
+    {"title", "overview", "outcome", "topics", "decisions", "proposals", "action_items",
+     "questions", "notes"}  (same shapes as above) -> {"ok": true, "summary": {...,"edited": true}}
+    409 while active or when there is no summary yet.
+
+GET /api/meetings/{id}/audio                      -> audio/wav (16 kHz mono), 404 if not kept
+DELETE /api/meetings/{id}                         -> {"ok": true}; 409 while active
+
+
+-----------------------------------------------------------------------------------------------
+5. LIVE CONNECTIONS (WebSockets, used by the web screen)
+-----------------------------------------------------------------------------------------------
+
+Audio is 16 kHz mono 16-bit PCM in binary frames (at most 64 KB each). The Origin header must
+be in ALLOWED_ORIGINS (a browser always sends it).
+
+wss://<domain>/ws/voice       one voice form-filling session
+  send first: {"type":"hello", "interaction_mode", "form_state", "today", "timezone"}
+  then audio frames, {"type":"text", text}, {"type":"flush"}, {"type":"barge_in", played_s, total_s},
+       {"type":"form_state", state, manual_fields}, {"type":"patch_result"|"action_result", request_id, result, state}
+  receives {"type":"ready"}, {"type":"state", state}, {"type":"user_transcript", text},
+       {"type":"assistant", text, kind}, {"type":"apply_patch", request_id, patch},
+       {"type":"action", request_id, action, payload}, {"type":"error", message, recoverable}
+  The assistant proposes field changes (apply_patch); the screen applies them and saves only
+  after the user confirms. Closed with code 1013 when MAX_VOICE_SESSIONS are in use.
+
+wss://<domain>/ws/meeting     one meeting recording
+  send first: {"type":"hello", "title", "nonce"}   or {"type":"resume", "id", "key"} to re-attach
+  then audio frames, {"type":"gap", bytes}, {"type":"continue"}, {"type":"stop"}
+  receives {"type":"started", id, key, ...}, {"type":"segment", idx, start_s, end_s, text},
+       {"type":"progress", recorded_s, elapsed_s, pending}, {"type":"reminder", n, elapsed_s, message},
+       {"type":"ended", id, reason, pending}, {"type":"error", message, recoverable, code}
+  The meeting belongs to the server: if the connection drops it keeps going and can be resumed
+  within MEETING_RESUME_SECONDS (180). Reminders every MEETING_REMINDER_MINUTES never stop it.
+
+
+-----------------------------------------------------------------------------------------------
+6. ERRORS AND LIMITS
+-----------------------------------------------------------------------------------------------
+
+  401  the access password is missing or wrong (Caddy), or for /api/v1 the API key
+  403  the Origin is not in ALLOWED_ORIGINS
+  404  not found
+  409  not possible right now (meeting still active, no summary/transcript yet)
+  413  a file is over 25 MB (Caddy refuses a whole request over 130 MB)
+  422  invalid input. {"detail": "invalid activity: ..."} for badly formed JSON (e.g. a list sent
+       as null), or {"detail": {"problems": [...]}} for values that failed the checks
+  503  an AI service is not running (detail says which); for /api/v1: API_KEYS is not set
+  Every error body is {"detail": ...}.
+
+  Files: 5 per activity, 25 MB each.  Voice sessions at once: MAX_VOICE_SESSIONS.
+  Meetings at once: MAX_MEETING_SESSIONS (10); length up to MEETING_MAX_MINUTES (480).
+
+
+-----------------------------------------------------------------------------------------------
+7. FOR OTHER APPLICATIONS: /api/v1, EVENTS AND WEBHOOKS
+-----------------------------------------------------------------------------------------------
+
+Turn it on (backend/.env, then restart the service; START-HERE.txt step W7 / L5):
+    API_KEYS=crm:k_...,reports:k_...       one name:key per application, 24+ characters
+    WEBHOOK_URL=https://crm.yourcompany.com/hooks/assistant      optional, to push events
+    WEBHOOK_SECRET=...                     16+ characters, shared with your application
+Without API_KEYS every /api/v1 address answers 503, and without WEBHOOK_URL nothing is sent
+anywhere: an offline install stays offline.
+
+Every request sends its key, either way:
+    X-API-Key: k_...
+    Authorization: Bearer k_...
+A missing or wrong key gives 401. Keep keys on servers, never in browser pages.
+
+7.1 Health
+  GET /api/v1/health
+    {"ok":true,"client":"crm","meetings_recording":0,"last_event":3,
+     "webhook":{"enabled":true,"pending":0,"delivered":3,"failed":0,"last_error":null}}
+  client is the name of your key. pending = events waiting to be sent (your receiver did not
+  answer yet), failed = given up after 24 hours (see 7.6). If the webhook settings are wrong,
+  webhook has "enabled":false and "problem" says why.
+
+7.2 Activities
+  GET  /api/v1/activities?limit=20         newest first, limit 1-100 (as GET /api/activities)
+  GET  /api/v1/activities/{id}             one activity; 404 if there is none
+  POST /api/v1/activities                  save one: exactly as POST /api/activities (section 3,
+                                           the same checks), from your server, with the key
+  Saving safely when the network is unreliable: send a header
+      Idempotency-Key: <your own id for this save, e.g. crm-order-42>   (up to 200 characters)
+  and repeat the same request until you get an answer. The first one saves; repeats return the
+  same answer, with the header "Idempotent-Replayed: true", and save nothing. Keys belong to
+  one application. A request that failed (4xx/5xx) does not use the key up. 409 means the same
+  key is being saved right now; try again a second later.
+
+      curl -H "X-API-Key: k_..." -H "Idempotency-Key: crm-order-42" \
+           --form-string 'activity={"fund_client":{"id":"cli-001","label":"ABC Capital"},"date":"2026-12-28","time":"15:00","topic":"Q1 plan","activity_format":"Call"}' \
+           https://assistant.yourcompany.com/api/v1/activities
+      {"ok":true,"id":"eda4e1dd2aff","created_at":"2026-12-28T11:40:16.535511+00:00","files":[]}
+
+7.3 Meeting notes
+  GET /api/v1/meetings?limit=50            newest first, limit 1-200 (as GET /api/meetings)
+  GET /api/v1/meetings/{id}                one meeting with its summary (as section 4)
+
+7.4 Events: everything that happened, in order
+  GET /api/v1/events?after=0&limit=100[&types=activity.saved,meeting.summarized]
+    {"events":[
+      {"seq":2,"id":"evt_e9e0b72ddb0a4c0b","type":"activity.saved",
+       "created_at":"2026-12-28T11:40:16.552515+00:00",
+       "data":{"activity":{"id":"eda4e1dd2aff","created_at":"2026-12-28T11:40:16.535511+00:00",
+                           "fund_client":{"id":"cli-001","label":"ABC Capital","sublabel":"Fund Client"},
+                           "corporate_access":false,"deal":null,"date":"2026-12-28","time":"15:00",
+                           "topic":"Q1 plan","activity_format":"Call","companies":[],"research":[],
+                           "cc_internal_team":false,"notes_html":"","files":[]},
+               "source":"api","client":"crm"}}],
+     "next_after":2}
+  Keep next_after and ask with after=<it> next time: you get only what is new, in order, and
+  nothing is missed even if your application was off for a day. seq numbers only go up and are
+  never reused. Events are kept EVENT_RETENTION_DAYS (30). limit 1-500.
+
+  Event types and their data:
+    activity.saved           {"activity": {...as GET /api/v1/activities/{id}...},
+                              "source": "screen" (the web screen / voice) or "api",
+                              "client": the key's name, or null from the screen}
+    meeting.summarized       {"meeting": {id, title, created_at, ended_at, recorded_s, status,
+                              end_reason, error, has_audio, warnings, summary, segment_count}}
+                              The transcript itself: GET /api/meetings/{id}/transcript.
+    meeting.summary_failed   {"meeting": {... same, error says why ...}}  e.g. Ollama was not
+                              running; it is sent again as meeting.summarized after a retry.
+  Unknown types in types= give 422. Ignore event types you do not know: new ones may be added.
+
+7.5 Webhooks: the server sends each event to you
+  When WEBHOOK_URL is set, every event above is POSTed there as JSON, as soon as it happens:
+    POST https://crm.yourcompany.com/hooks/assistant
+    Content-Type: application/json
+    User-Agent: ActivityAssistant-Webhook/1
+    X-Assistant-Event: activity.saved
+    X-Assistant-Delivery: evt_e9e0b72ddb0a4c0b       (the event id; the same on every retry)
+    X-Assistant-Timestamp: 1798457999                (Unix seconds)
+    X-Assistant-Signature: sha256=<hex>
+    {"id":"evt_e9e0b72ddb0a4c0b","seq":2,"type":"activity.saved","created_at":"...","data":{...}}
+
+  Your receiver must:
+    1. check the signature: HMAC-SHA256 with WEBHOOK_SECRET over
+           <X-Assistant-Timestamp> + "." + <the raw body bytes>
+       as lower-case hex, compared in constant time with the part after "sha256=";
+    2. refuse a timestamp more than 5 minutes off (stops an old request being replayed);
+    3. ignore an event id it has already handled (a retry can arrive twice);
+    4. answer any 2xx within 10 seconds, then do the slow work. Redirects are not followed.
+  deploy/integration/receiver_example.py does all four (Python standard library only): read it,
+  or run it to watch events arrive.
+
+  Retries: if your receiver is down or answers anything but 2xx, the event is sent again after
+  10 s, 1 min, 5 min, 30 min, 2 h, then every 6 h, for 24 hours. Each event is retried on its
+  own, so after an outage events can arrive out of order: sort by seq if order matters. Waiting
+  deliveries survive a restart of the server. After 24 hours the event is marked failed (health shows it); nothing is lost, it is
+  still in /api/v1/events.
+  POST /api/v1/webhook/test     sends a "ping" event (only to the webhook, not in the list):
+                                202 {"queued":true,"event_id":"evt_..."}; 409 if webhooks are off
+  POST /api/v1/webhook/retry    sends the failed events again: {"requeued": 1}
+
+7.6 Which to use
+  Webhooks are quick (seconds). Events (/api/v1/events) are the safety net: an application that
+  pulls them every few minutes, from its last next_after, never misses anything, even if a
+  webhook was lost or the receiver was down for days. Many applications use both: the webhook
+  as a nudge, then read the events. deploy/integration/pull_example.py is a complete puller:
+      python pull_example.py --url https://assistant.yourcompany.com --key k_... --follow
+
+
+-----------------------------------------------------------------------------------------------
+8. COMPANY CRM: EVERY SAVED ACTIVITY IS SENT TO IT
+-----------------------------------------------------------------------------------------------
+
+Turn it on in the app's Configuration tab (8.5), or in backend/.env and restart
+(START-HERE.txt step W8 / L6):
+    CRM_URL=https://<crm host>/services/activities
+    CRM_CLIENT_ACCESS_KEY=...     CRM_API_KEY=...     CRM_REG_ID=...
+    CRM_BEARER_TOKEN=...          (the token only, without "Bearer")
+    CRM_UUQID=...
+Values saved in the Configuration tab override these and apply at once.
+Every activity is saved here first. Then, in the background, it is POSTed to CRM_URL with the
+headers Accept, Content-Type: application/json, ClientAccessKey, X-Api-Key, RegID,
+Authorization: Bearer <token> and UUQID, and this body (the CRM's own format):
+
+    {"IdActivity": 0, "IdFrep": "7729", "IdComprep": "", "Topic": "Test activity",
+     "ActivityType": "Meeting In-Person", "Date": "2026-12-28T00:00:00", "ActivityTime": "16:59:00",
+     "Note": "<div>okay</div>", "MeetingType": "In-Person", "Location": "", "IsPotential": true,
+     "IdRms": [], "IdProducts": [3211], "IdCompanies": [], "uuqid": "<CRM_UUQID>",
+     "createdDt": "2026-12-28T16:59:00.4", "IdDeal": 109, "IdDealsManage": 109,
+     "deal": "HDFC Bank – Equity Fundraising", "Deal": "HDFC Bank – Equity Fundraising",
+     "Filename": "", "filePath": "", "FileBase64": ""}
+
+8.1 Where each field comes from
+    IdFrep / IdComprep   Fund Client / Company Exec: a fund client's CRM id goes in IdFrep, a
+                         company executive's in IdComprep (8.2)
+    Topic, Note          Topic; Notes (HTML)
+    ActivityType         Activity Format (Call, Email, Meeting In-Person, Meeting Online, Model, Bespoke)
+    MeetingType          "In-Person" / "Online" for the two meeting formats, else ""
+    Date, ActivityTime   Date and Time
+    IdDeal, IdDealsManage, deal, Deal   Tag a Deal (its CRM id and name; 0 and "" when none)
+    IdCompanies          Companies Discussed (CRM ids)
+    IdProducts           Research Discussed (CRM ids)
+    createdDt            when it was saved, local time
+    Filename, FileBase64 the first attachment (the CRM takes one file; others are named in a warning)
+    IsPotential          CRM_IS_POTENTIAL (true), or the Configuration tab
+    IdActivity 0 (new), Location "", IdRms [], filePath "": not collected by this form.
+    Corporate Access and Cc Internal Team have no field in the CRM's format and are not sent.
+
+8.2 The CRM's ids: the mapping file
+  The CRM knows clients, deals, companies and products by its own numbers. The easiest way to
+  give them is the Configuration tab (8.5). By hand: copy backend/crm_ids.example.json to
+  crm_ids.json in the data folder (beside activity.db, or CRM_ID_MAP) and put each number in:
+      "clients":   {"cli-001": {"IdFrep": "7729"}, "cli-008": {"IdComprep": "4411"}},
+      "deals":     {"deal-001": 109},
+      "companies": {"co-007": 501},
+      "research":  {"res-001": 3211}
+  The file is read again when it changes (no restart). Options whose own id is already a CRM
+  number need no entry. Nothing is guessed: an activity using an option without a CRM id, or
+  a name typed instead of chosen, is HELD with a message saying which one, and is not sent.
+
+8.3 What happens when something goes wrong
+    CRM down, slow, or HTTP 5xx / 408 / 429   tried again after 30 s, 2, 10, 30 min, 2 h, then
+                                              every 6 h, for 3 days; then "failed"
+    HTTP 401 / 403 (token expired)            "held": save a new Bearer token in the
+                                              Configuration tab (sent again at once), or put it
+                                              in .env, restart, then POST /api/crm/retry
+    a missing CRM id or value                 "held" until the CRM id is added (at once from the
+                                              Configuration tab; after editing the file, retry)
+    other 4xx, or 200 with "success": false   "failed": the CRM's reason is kept; fix, then retry
+  Saving on the screen never waits for the CRM and never fails because of it.
+  Note: the CRM's format has no duplicate protection. If the CRM saved an activity but the
+  answer was lost (a timeout), the retry can create it a second time there.
+
+8.4 Checking it
+  GET  /api/crm/status                  counts (pending, sent, held, failed) and the last 20,
+                                        each with the error or the CRM's answer
+  GET  /api/crm/preview/{activity_id}   the exact JSON that is (or would be) sent; the header
+                                        names, never their secret values. 409 says what is missing
+  POST /api/crm/retry                   send the held and failed ones again: {"requeued": 2}
+  While no CRM address is set (or sending is off), status says so: "enabled": false, "problem".
+  The Configuration tab shows the same list, with each activity's JSON.
+
+8.5 The Configuration tab
+  A tab of the app, beside Meeting notes, for the person who sets up the CRM link:
+    CRM connection  the address, ClientAccessKey, X-Api-Key, RegID, Bearer token, UUQID,
+                    IsPotential, sending the first attachment, and on/off. Saved in
+                    crm_config.json beside activity.db (CRM_CONFIG); each value saved there
+                    overrides .env and is used from the next request, without a restart.
+                    "Use backend/.env values" forgets them. The secret values are never shown
+                    again (only their last 4 characters); when the token is a JWT, the tab
+                    shows when it expires.
+    CRM records     each list option's CRM number (and, for a client, Fund Client = IdFrep or
+                    Company Exec = IdComprep), and new CRM records (a name and the CRM's number)
+                    added to the form's lists at once. Only records added there can be renamed
+                    or removed. Saved in crm_ids.json (8.2).
+    Client lists    the CRM's fund client and company exec lists, merged into the form's
+                    Fund Client list (8.6).
+    Sending         what was sent, what waits and why, and "Send waiting ones again".
+  Activities held for a missing id or a refused token are tried again as soon as a value is
+  saved there. Protect the tab with CONFIG_PASSWORD in backend/.env (then restart): without
+  it, anyone who can open the app can change the CRM values. The voice assistant cannot use
+  any of this; it only fills in the form.
+  The same as calls (header X-Config-Password when CONFIG_PASSWORD is set):
+    GET    /api/crm/config                     everything the tab shows (no secret values)
+    PUT    /api/crm/config/connection          {"bearer_token": "...", "enabled": true, ...}
+                                               only the fields sent change; "" removes a value
+    DELETE /api/crm/config/connection          use the .env values again
+    POST   /api/crm/config/records             {"kind": "clients", "label": "HDFC Fund Desk",
+                                                "crm_id": "7729", "client_type": "fund"}
+    PUT    /api/crm/config/records/{id}        {"crm_id": "1234", "client_type": "exec"}
+    DELETE /api/crm/config/records/{id}        only records added on the tab
+    PUT    /api/crm/config/clients-source      the client lists' settings (8.6)
+    POST   /api/crm/config/clients-source/test what a load would bring; nothing is changed
+    POST   /api/crm/config/clients-source/load load the lists now
+
+8.6 The client lists from the CRM
+  The CRM lists fund clients at one address and company execs at another, with the same API
+  key. The form's Fund Client list becomes the two merged. Set on the Configuration tab (or
+  CRM_CLIENTS_URL, CRM_EXECS_URL and CRM_CLIENTS_API_KEY in backend/.env). The tab fills in
+  both addresses beside the CRM's activities address (…/services/fundreps and
+  …/services/companyreps, ?pageIndex=1&pageSize=100&offset=1); "Save and load clients" saves
+  and loads in one step. The demo clients stay in the form until the CRM's clients are in.
+  For all the lists:
+    the key and its header X-Api-Key: <key>, Authorization: Bearer <key>, or a header name
+                           you give; the CRM connection's headers (ClientAccessKey, RegID,
+                           UUQID, token) can be sent too
+    refresh                every hour, 6 hours, day, or only by hand
+  For each address (up to 10; add more than one of a kind if the CRM splits a list):
+    name                   shown on the tab, e.g. "Fund clients", "Company execs"
+    sent as                Fund Client (IdFrep) or Company Exec (IdComprep)
+    address and method     GET (or POST, with an optional JSON body), https only
+    where the clients are  found by themselves in answers such as
+                           {"data": [{"IdFrep": 7729, "Name": "...", "CompanyName": "..."}]};
+                           otherwise give the list's place (result.items), the number's field
+                           (IdFrep, contact.ClientNo) and the name's (Name, FirstName+LastName)
+  "Test" shows, for each address, what was found (how many, which fields, the first clients)
+  and how many clients the merged list would hold. It changes nothing.
+  "Load clients now" makes the Fund Client list exactly the merged lists: new clients are
+  added, changed names updated, clients the CRM no longer lists removed. Each keeps the CRM's
+  number (option id crm-frep-7729 or crm-comprep-1234), so it is sent as IdFrep 7729 or
+  IdComprep 1234 with no entry in crm_ids.json. In the form a fund client shows "Fund Client"
+  under its name (with its company), a company exec its designation.
+  The demo clients are hidden from the form while the lists are used (they are not deleted).
+  An entry without a numeric id or a name is skipped and counted; a client in two lists of the
+  same kind is listed once. If one address cannot be reached, refuses the key, or answers with
+  no usable client, its clients loaded before are kept, the others are updated, and the tab
+  shows which one failed and why. If every address fails, nothing changes. Removing an address
+  from the tab removes its clients at the next load. A client added by hand on the tab that is
+  also in a CRM list is listed once. Only the CRM's lists are read: nothing is written to it.
+  A list in pages is read to its last page. The page is found in the address (or a POST body)
+  as pageIndex, pageNumber, page or currentPage, with pageSize (or limit, take, size) and an
+  offset (or skip, start) when there is one, e.g.
+    https://crm.yourcompany.com/services/companyreps?pageIndex=1&pageSize=10&offset=1
+  How the CRM counts its pages is learnt on page 2 (pageIndex+1; or offset by rows or pages):
+  the first way that brings new clients is used for the rest. Reading stops at a short or empty
+  page, at a total the answer reports (totalCount, totalRecords, total, totalPages), or when a
+  page brings no new client. If a page fails, the whole address counts as failed and its
+  clients from before are kept. A larger pageSize means fewer requests (at most 1000 pages).

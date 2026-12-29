@@ -20,6 +20,7 @@ from typing import Callable, Literal
 from difflib import SequenceMatcher
 
 from ..catalog import STRONG, Catalog, pick_candidate, scan_mentions
+from ..form_spec import canonical_format, is_generic_meeting
 from ..providers.base import LLMProvider, ProviderError
 from ..schemas import FormSnapshot, Option
 from ..validation import missing_required
@@ -29,7 +30,7 @@ from ..datetime_parse import resolve_date, resolve_time
 from .extraction import Extraction, ExtractionFailed, NameRef, extract
 from .prompts import SYSTEM_PROMPT, build_user_message
 from .replies import (
-    GUIDED_ORDER, GUIDED_QUESTIONS, SPOKEN, clarification_question, describe_applied, describe_problems,
+    GUIDED_ORDER, GUIDED_QUESTIONS, MEETING_KIND_QUESTION, SPOKEN, clarification_question, describe_applied, describe_problems,
     overwrite_question, review_summary, spoken_date, spoken_time,
 )
 
@@ -99,6 +100,7 @@ class Engine:
         self.last_question = ""
         self.save_prompted = False
         self.offer_review = False
+        self.meeting_kind_unclear = False  # "a meeting" was said: ask in person or online
 
     # ------------------------------------------------------------- public
     def note_manual_edits(self, fields: list[str]) -> None:
@@ -264,11 +266,20 @@ class Engine:
             drop("time")
         if e.topic and (not g.grounded_text(e.topic, u, 0.5) or (state.topic and not _TOPIC_CUE.search(u))):
             drop("topic")
-        if e.activity_format and not (
-                g.grounded_format(e.activity_format, u)
-                # Without restrictions, any format the user actually said is accepted.
-                or (not self.actions.strict and g.grounded_text(e.activity_format, u, 0.8))):
-            drop("activity_format")
+        if e.activity_format:
+            known = canonical_format(e.activity_format)
+            if is_generic_meeting(e.activity_format):
+                e.activity_format = None  # in person or online? asked below, never guessed
+            elif known:
+                # One of the options: the user must have said words that name it, so "their
+                # business model" never becomes Model and "a meeting" never picks a kind.
+                if g.grounded_format(known, u):
+                    e.activity_format = known
+                else:
+                    drop("activity_format")
+            elif not (not self.actions.strict and g.grounded_text(e.activity_format, u, 0.8)):
+                # Without restrictions, a format the user actually said (not an option) is accepted.
+                drop("activity_format")
         for name in ("companies_add", "companies_remove", "research_add", "research_remove"):
             kept = [x for x in getattr(e, name) if g.grounded_name(x, u) or g.grounded_text(x, u, 0.6)]
             if len(kept) != len(getattr(e, name)):
@@ -336,6 +347,8 @@ class Engine:
             fmts = g.formats_mentioned(u)
             if len(fmts) == 1:
                 e.activity_format = fmts[0]
+            elif g.meeting_kind_unclear(u) and len(fmts) == 2:
+                self.meeting_kind_unclear = True
         if not e.fund_client and not state.fund_client:
             # A known client named right after "with / met / called ..." (word for word).
             for cue in _WITH_CUE.finditer(u):
@@ -418,6 +431,11 @@ class Engine:
             p.asked += 1
             return p.question
         state = self.port.current_state()
+        if self.meeting_kind_unclear:
+            self.meeting_kind_unclear = False
+            if not self._filled("activity_format", state):
+                self.asked.add("activity_format")
+                return MEETING_KIND_QUESTION
         if self.mode == "guided":
             for f in GUIDED_ORDER:
                 if f in self.asked or self._filled(f, state):

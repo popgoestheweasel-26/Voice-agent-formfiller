@@ -31,9 +31,9 @@ CASES: list[tuple[str, dict]] = [
      {"client": "cli-011", "deal": "deal-005", "date": "2026-12-23", "time": "15:00", "format": "Call",
       "companies": None}),   # ABC Technologies is the client's firm, not a discussed company
     ("Met Sarah Chen in person last Monday to talk about the Contoso series C placement.",
-     {"client": "cli-008", "date": "2026-12-21", "format": "Meeting", "deal": "deal-001", "companies?": None}),
+     {"client": "cli-008", "date": "2026-12-21", "format": "Meeting In-Person", "deal": "deal-001", "companies?": None}),
     ("Zoom with Bluewater at 11 am. Please mark it as corporate access and cc the internal team.",
-     {"client": "cli-003", "time": "11:00", "format": "Video Call", "corporate_access": True, "cc": True}),
+     {"client": "cli-003", "time": "11:00", "format": "Meeting Online", "corporate_access": True, "cc": True}),
     ("We discussed Apple and Microsoft and went through the macro monthly report.",
      {"companies": {"co-007", "co-008"}, "research": {"res-005"}}),
     ("Call with Michael Brown on the 15th of December. They want a revised proposal by Friday and "

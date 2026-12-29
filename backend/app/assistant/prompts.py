@@ -25,7 +25,8 @@ Rules:
 - deal: a deal or transaction the user wants tagged.
 - date / time: copy the user's words ("yesterday", "last Monday", "3 PM").
 - topic: a short Title Case title, only from the user's words.
-- activity_format: one of {ACTIVITY_FORMATS}, only if the user said it (call, met, video...).
+- activity_format: one of {ACTIVITY_FORMATS}, only if the user said it (call, email, in person,
+  online / video / Zoom, model, bespoke). A plain "meeting" does not say which kind: null.
 - corporate_access / cc_internal_team: true or false only if the user explicitly asked.
 - notes: other meeting details, decisions and action items in plain sentences or "- " bullets,
   in the user's meaning. Do not repeat the client, date, time or topic. null if none.

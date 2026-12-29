@@ -1,5 +1,5 @@
 import { Mic, MicOff, Paperclip, X } from "lucide-react";
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import { validateForm } from "../lib/validation";
 import { useFormStore } from "../state/formStore";
 import { useUiStore } from "../state/uiStore";
@@ -14,6 +14,8 @@ export function ActivityForm({ showMissing }: { showMissing: boolean }) {
   const setValue = useFormStore((s) => s.setValue);
   const meta = useUiStore((s) => s.meta);
   const free = !meta.strict_validation;
+  const formatOptions = useMemo(() => meta.activity_formats.map((f) => ({ id: f, label: f })), [meta.activity_formats]);
+  const format = v.activityFormat ? (formatOptions.find((o) => o.label === v.activityFormat) ?? { id: `free:${v.activityFormat}`, label: v.activityFormat }) : null;
   const problems = showMissing ? validateForm(v, meta.activity_formats, pendingText, meta.max_files, meta.strict_validation) : [];
   const missing = (f: string) => problems.some((p) => p.field === f);
 
@@ -40,7 +42,7 @@ export function ActivityForm({ showMissing }: { showMissing: boolean }) {
         <Combobox
           kind="clients"
           field="fund_client"
-          placeholder="Select, or type 2+ characters to search"
+          placeholder="Select, or type to search"
           allowFree={free}
           value={v.fundClient}
           onChange={(o) => setValue("fundClient", o)}
@@ -48,19 +50,20 @@ export function ActivityForm({ showMissing }: { showMissing: boolean }) {
       </FieldShell>
 
       <FieldShell field="deal" label="Tag a Deal" missing={missing("deal")}>
-        <Combobox kind="deals" field="deal" minChars={0} allowFree={free} placeholder="Choose an option" value={v.deal} onChange={(o) => setValue("deal", o)} />
+        <Combobox kind="deals" field="deal" allowFree={free} placeholder="Choose an option" value={v.deal} onChange={(o) => setValue("deal", o)} />
       </FieldShell>
 
       <FieldShell field="date" label="Date" missing={missing("date")}>
-        <input type="date" className="field-input" value={v.date} onChange={(e) => setValue("date", e.target.value)} />
+        <input id="input-date" type="date" className="field-input" value={v.date} onChange={(e) => setValue("date", e.target.value)} />
       </FieldShell>
 
       <FieldShell field="time" label="Time:" missing={missing("time")}>
-        <input type="time" className="field-input" value={v.time} onChange={(e) => setValue("time", e.target.value)} />
+        <input id="input-time" type="time" className="field-input" value={v.time} onChange={(e) => setValue("time", e.target.value)} />
       </FieldShell>
 
       <FieldShell field="topic" label="Topic">
         <input
+          id="input-topic"
           className="field-input"
           placeholder="Enter Meeting Title"
           maxLength={free ? undefined : 200}
@@ -70,25 +73,16 @@ export function ActivityForm({ showMissing }: { showMissing: boolean }) {
       </FieldShell>
 
       <FieldShell field="activity_format" label="Activity Format" required missing={missing("activity_format")}>
-        {free ? (
-          <>
-            <input
-              className="field-input"
-              list="activity-formats"
-              placeholder="Choose or type a format"
-              value={v.activityFormat}
-              onChange={(e) => setValue("activityFormat", e.target.value)}
-            />
-            <datalist id="activity-formats">
-              {meta.activity_formats.map((f) => <option key={f} value={f} />)}
-            </datalist>
-          </>
-        ) : (
-          <select className="field-input cursor-pointer" value={v.activityFormat} onChange={(e) => setValue("activityFormat", e.target.value)}>
-            {!v.activityFormat && <option value="">Choose an option</option>}
-            {meta.activity_formats.map((f) => <option key={f} value={f}>{f}</option>)}
-          </select>
-        )}
+        {/* The same dropdown as the other fields: every format is listed on focus, also when one
+            is already chosen (a browser datalist only showed options matching the current text). */}
+        <Combobox
+          field="activity_format"
+          options={formatOptions}
+          allowFree={free}
+          placeholder={free ? "Choose or type a format" : "Choose an option"}
+          value={format}
+          onChange={(o) => setValue("activityFormat", o?.label ?? "")}
+        />
       </FieldShell>
 
       <FieldShell field="companies" label="Companies Discussed" missing={missing("companies")}>
@@ -160,7 +154,7 @@ function FileField() {
           <Paperclip size={14} /> Choose Files
         </button>
         <span className="text-sm text-slate-700">{files.length ? `${files.length} file${files.length > 1 ? "s" : ""} chosen` : "No file chosen"}</span>
-        <input ref={ref} type="file" multiple hidden onChange={(e) => add(e.target.files)} />
+        <input ref={ref} id="input-files" type="file" multiple hidden onChange={(e) => add(e.target.files)} />
       </div>
       {files.length === 0 ? (
         <p className="mt-2 text-sm italic text-slate-500">No file selected</p>
@@ -202,7 +196,7 @@ function NotesTabs() {
   const tabCls = (t: string) =>
     `px-7 py-2.5 text-[15px] ${tab === t ? "-mb-px rounded-t border border-b-white border-slate-200 bg-white font-semibold text-slate-900" : "text-slate-600 hover:text-slate-900"}`;
   return (
-    <FieldShell field="notes" label="">
+    <FieldShell field="notes" label="" labelFor={null}>
       <div className="flex border-b border-slate-200" role="tablist">
         <button role="tab" aria-selected={tab === "notes"} className={tabCls("notes")} onClick={() => setTab("notes")}>Notes</button>
         <button role="tab" aria-selected={tab === "transcription"} className={tabCls("transcription")} onClick={() => setTab("transcription")}>Transcription</button>

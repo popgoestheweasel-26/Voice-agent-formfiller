@@ -49,6 +49,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from ..audio.vad import SAMPLE_RATE, Segmenter, VadConfig
 from ..config import Settings
+from ..integration import events
 from ..providers.base import ProviderError
 from .store import MeetingStore, now_iso
 from .summarize import chunk_budget, part_notes, prompt_lines, split_parts, summarize
@@ -192,10 +193,12 @@ async def run_summary(store: MeetingStore, llm: Any, meeting_id: str, settings: 
                                   cache=store, meeting_id=meeting_id)
     except ProviderError as e:
         store.update(meeting_id, status="failed", error=f"Summary failed: {e}. The transcript is saved; press Summarise to try again.")
+        _announce(store, meeting_id, events.MEETING_SUMMARY_FAILED)
         return
     except Exception:  # noqa: BLE001
         log.exception("summary failed")
         store.update(meeting_id, status="failed", error="Summary failed unexpectedly. The transcript is saved; press Summarise to try again.")
+        _announce(store, meeting_id, events.MEETING_SUMMARY_FAILED)
         return
     meeting = store.get(meeting_id) or {}
     summary["warnings"] = list(meeting.get("warnings") or []) + summary.get("warnings", [])
@@ -203,6 +206,15 @@ async def run_summary(store: MeetingStore, llm: Any, meeting_id: str, settings: 
     if not meeting.get("title") and summary.get("title"):
         fields["title"] = summary["title"][:200]
     store.update(meeting_id, **fields)
+    _announce(store, meeting_id, events.MEETING_SUMMARIZED)
+
+
+def _announce(store: MeetingStore, meeting_id: str, event_type: str) -> None:
+    """Tell other applications (integration channel); does nothing when it is off."""
+    if events.enabled():
+        meeting = store.get(meeting_id)
+        if meeting:
+            events.publish(event_type, {"meeting": events.meeting_data(meeting)})
 
 
 class MeetingJob:
