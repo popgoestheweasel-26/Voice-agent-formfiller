@@ -9,3 +9,12 @@ backend/data/
 *.tsbuildinfo
 backend/models/
 release/
+# .NET build output (frontend/ActivityAssistant.Web and its tests)
+bin/
+obj/
+*.user
+.vs/
+TestResults/
+# The company's CRM source, kept here only as a reference for the screen's structure and look.
+# It is proprietary: never commit it.
+CRM/

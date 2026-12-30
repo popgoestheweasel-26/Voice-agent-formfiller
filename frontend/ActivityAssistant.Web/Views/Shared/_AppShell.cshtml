@@ -1,0 +1,24 @@
+@model AppShellViewModel
+@using System.Text.Json
+@{
+    string? Hidden(AppSection s) => s == Model.Section ? null : "hidden";
+}
+@* One page holds all three sections; the menu switches between them without reloading, so a
+   meeting recording or a voice session keeps running while the user moves around. *@
+<script id="app-meta" type="application/json">@Html.Raw(JsonSerializer.Serialize(Model.Meta))</script>
+<script id="app-boot" type="application/json">@Html.Raw(JsonSerializer.Serialize(new { section = AppShellViewModel.Key(Model.Section), metaFromBackend = Model.MetaFromBackend }))</script>
+
+<section class="app-section" data-section="activity" hidden="@Hidden(AppSection.Activity)" aria-labelledby="activity-title">
+    <partial name="~/Views/ActivityView/_ActivityForm.cshtml" model="Model" />
+</section>
+
+<section class="app-section" data-section="meetings" hidden="@Hidden(AppSection.MeetingNotes)" aria-labelledby="meetings-title">
+    <partial name="~/Views/MeetingNotesView/_MeetingNotes.cshtml" model="Model" />
+</section>
+
+<section class="app-section" data-section="config" hidden="@Hidden(AppSection.Configuration)" aria-labelledby="config-title">
+    <partial name="~/Views/ConfigurationView/_Configuration.cshtml" model="Model" />
+</section>
+
+<partial name="~/Views/ActivityView/_ReviewModal.cshtml" />
+<partial name="~/Views/ActivityView/_VoiceAssistant.cshtml" />

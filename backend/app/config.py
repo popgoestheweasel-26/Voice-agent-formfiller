@@ -147,7 +147,7 @@ def get_settings() -> Settings:
     # write to on a server), unless they are given a place of their own.
     data_dir = database_path.parent
     return Settings(
-        whisper_model=os.getenv("WHISPER_MODEL", "small"),
+        whisper_model=os.getenv("WHISPER_MODEL", "small.en"),
         whisper_device=os.getenv("WHISPER_DEVICE", "auto"),
         whisper_compute_type=os.getenv("WHISPER_COMPUTE_TYPE", "int8"),
         whisper_model_dir=_path(os.getenv("WHISPER_MODEL_DIR", "models")),

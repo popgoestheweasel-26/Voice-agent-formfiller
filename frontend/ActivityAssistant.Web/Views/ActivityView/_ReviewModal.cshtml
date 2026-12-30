@@ -1,0 +1,19 @@
+@* Review stage. Saving happens only from here: the Confirm button, or a spoken confirmation
+   that the backend has verified while this dialog is open (js/ui/reviewDialog.js). *@
+<div class="modal fade" id="review-modal" tabindex="-1" aria-labelledby="review-title" aria-hidden="true">
+    <div class="modal-dialog modal-lg modal-dialog-centered modal-dialog-scrollable">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h2 class="modal-title h5" id="review-title">Review activity</h2>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close review"></button>
+            </div>
+            <div class="modal-body" id="review-body"></div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-light btn-aa" data-bs-dismiss="modal">Keep editing</button>
+                <button type="button" class="btn btn-dark btn-aa" id="review-confirm">
+                    <span class="spinner-border spinner-border-sm d-none" aria-hidden="true"></span> Confirm &amp; Save
+                </button>
+            </div>
+        </div>
+    </div>
+</div>

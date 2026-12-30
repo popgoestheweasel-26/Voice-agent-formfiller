@@ -1,0 +1,27 @@
+# systemd unit for the web screen (ASP.NET Core). Install: sudo cp deploy/activity-assistant-web.service /etc/systemd/system/
+# Caddy sends the pages here; /api and /ws go to the backend (activity-assistant.service) directly.
+[Unit]
+Description=Activity Assistant web screen (ASP.NET Core)
+After=network-online.target activity-assistant.service
+
+[Service]
+User=activity
+Group=activity
+WorkingDirectory=/opt/activity-assistant/frontend/site
+Environment=ASPNETCORE_ENVIRONMENT=Production
+Environment=DOTNET_CLI_TELEMETRY_OPTOUT=1
+Environment=DOTNET_NOLOGO=1
+# Workstation garbage collection: a small, steady memory footprint (about 60-100 MB).
+Environment=DOTNET_gcServer=0
+# The installer replaces /usr/bin/dotnet with the path it found.
+ExecStart=/usr/bin/dotnet /opt/activity-assistant/frontend/site/ActivityAssistant.Web.dll --urls http://127.0.0.1:5080 --Backend:BaseUrl http://127.0.0.1:8000
+Restart=always
+RestartSec=5
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

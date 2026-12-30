@@ -45,7 +45,7 @@ def catalog() -> Catalog:
 
 
 class FakeBrowser:
-    """Applies patches the way the React form store does and records actions."""
+    """Applies patches the way the browser's form store does and records actions."""
 
     def __init__(self) -> None:
         self.state = FormSnapshot(date="2026-12-24", time="15:29", activity_format="Call",

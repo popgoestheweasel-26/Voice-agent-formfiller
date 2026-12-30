@@ -1,4 +1,5 @@
-# Caddy: automatic HTTPS (Let's Encrypt), serves the built frontend, proxies API + WebSocket.
+# Caddy: automatic HTTPS (Let's Encrypt). /api and /ws go straight to the Python backend
+# (127.0.0.1:8000); every other address is the web screen (ASP.NET Core, 127.0.0.1:5080).
 # Install: sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
 assistant.example.com {
 	encode zstd gzip
@@ -25,10 +26,10 @@ assistant.example.com {
 			stream_close_delay 5m
 		}
 	}
+	# The web screen (ASP.NET Core MVC: pages, scripts, styles). Restarting it does not touch
+	# voice sessions or meeting recordings, which go to the backend above.
 	handle {
-		root * /opt/activity-assistant/frontend/dist
-		try_files {path} /index.html
-		file_server
+		reverse_proxy 127.0.0.1:5080
 	}
 
 	header {

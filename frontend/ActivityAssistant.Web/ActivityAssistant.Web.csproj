@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- The web screen of the Activity Assistant: ASP.NET Core MVC (same structure as the CRM).
+       It serves the pages and forwards /api and /ws to the Python backend (speech, AI, data). -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>ActivityAssistant.Web</RootNamespace>
+    <!-- Runs on .NET 8 or any newer runtime the server has (8, 9, 10, 11...). -->
+    <RollForward>LatestMajor</RollForward>
+    <InvariantGlobalization>true</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- Microsoft's reverse proxy (MIT licence): forwards HTTP and WebSockets to the backend. -->
+    <PackageReference Include="Yarp.ReverseProxy" Version="2.3.0" />
+  </ItemGroup>
+
+</Project>

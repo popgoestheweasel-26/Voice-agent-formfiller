@@ -1,19 +1,20 @@
 """Build the deployment package: one zip with everything the server needs, the web screen pre-built.
 
     python deploy/package/make_package.py               # builds into release/
-    python deploy/package/make_package.py --skip-build  # reuse frontend/dist
+    python deploy/package/make_package.py --skip-build  # reuse the last web screen build (release/_site)
 
 The zip's top folder is the install folder itself:
     START-HERE.txt   step-by-step installation (Windows or Linux server)
     API.txt          the server's API, for apps that use it
     VERSION.txt      version and source commit
     backend/         the Python service (no .env, data, models or .venv)
-    frontend/dist/   the web screen (served by the server itself)
+    frontend/site/   the web screen (ASP.NET Core, built with dotnet publish; runs on Windows and
+                     Linux with the ASP.NET Core Runtime 8 or newer)
     deploy/          install scripts (windows/, install-linux.sh) and server configuration
     docs/            DEPLOYMENT.md (Linux details, sizing, troubleshooting), TESTING.md
 
-Needs: git, Node 20.19+ with frontend/node_modules (npm ci), Python 3. Also writes the unpacked
-folder next to the zip, so its contents can be looked at.
+Needs: git, the .NET SDK 8 or newer, Python 3. Also writes the unpacked folder next to the zip,
+so its contents can be looked at.
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 FRONTEND = ROOT / "frontend"
+WEB_PROJECT = FRONTEND / "ActivityAssistant.Web" / "ActivityAssistant.Web.csproj"
 HERE = Path(__file__).resolve().parent
 
 # Source files that go in, as git sees them (tracked, or new and not ignored).
@@ -61,18 +63,25 @@ def git_files() -> list[str]:
 
 def version() -> str:
     sha = run(["git", "rev-parse", "--short", "HEAD"], ROOT).strip()
-    dirty = bool(run(["git", "status", "--porcelain", "--", *INCLUDE, "frontend/src", "frontend/public"], ROOT).strip())
+    dirty = bool(run(["git", "status", "--porcelain", "--", *INCLUDE, "frontend/ActivityAssistant.Web"], ROOT).strip())
     return f"{dt.date.today():%Y.%m.%d}-{sha}{'-modified' if dirty else ''}"
 
 
-def check_frontend() -> None:
-    index = FRONTEND / "dist" / "index.html"
-    if not index.is_file():
-        sys.exit(f"{index} is missing: run without --skip-build")
-    if '"/assets/' not in index.read_text(encoding="utf-8"):
-        sys.exit(f"{index} has the wrong base path (it must reference /assets/...)")
-    if not (FRONTEND / "dist" / "worklets" / "pcm-recorder.js").is_file():
-        sys.exit("frontend/dist/worklets/pcm-recorder.js is missing")
+def build_site(site: Path) -> None:
+    """dotnet publish: framework-dependent and portable (no runtime identifier), so the same
+    files run on Windows and Linux."""
+    if site.exists():
+        shutil.rmtree(site)
+    run(["dotnet", "publish", str(WEB_PROJECT), "-c", "Release", "-o", str(site), "--nologo",
+         "-p:DebugType=None", "-p:GenerateDocumentationFile=false", "-p:UseAppHost=false"], ROOT)
+
+
+def check_site(site: Path) -> None:
+    for need in ("ActivityAssistant.Web.dll", "ActivityAssistant.Web.runtimeconfig.json", "appsettings.json",
+                 "Yarp.ReverseProxy.dll", "wwwroot/js/app.js", "wwwroot/worklets/pcm-recorder.js",
+                 "wwwroot/lib/select2/select2.min.js", "wwwroot/lib/THIRD-PARTY-NOTICES.txt"):
+        if not (site / need).is_file():
+            sys.exit(f"{site / need} is missing: run without --skip-build")
 
 
 def content(src: Path) -> bytes:
@@ -88,14 +97,16 @@ def main() -> None:
     ap.add_argument("--skip-build", action="store_true")
     args = ap.parse_args()
 
+    site = Path(args.out) / "_site"
     if not args.skip_build:
-        print("Building the web screen (frontend/dist) ...")
-        run(["npm", "run", "build"], FRONTEND)
-    check_frontend()
+        print("Building the web screen (dotnet publish) ...")
+        build_site(site)
+    check_site(site)
 
     files = git_files()
     for need in ("backend/app/main.py", "backend/requirements.txt", "deploy/windows/install.ps1",
                  "deploy/install-linux.sh", "deploy/env.production.example", "deploy/Caddyfile",
+                 "deploy/activity-assistant-web.service", "deploy/windows/check.ps1",
                  "backend/app/integration/api.py", "backend/app/integration/crm.py",
                  "backend/app/integration/crm_config.py", "backend/app/integration/crm_clients.py",
                  "deploy/integration/receiver_example.py",
@@ -115,8 +126,8 @@ def main() -> None:
                          "'-modified' means it was built with changes that were not committed yet.\n").encode(), False),
     ]
     entries += [(rel, content(ROOT / rel), Path(rel).suffix in EXECUTABLE) for rel in files]
-    entries += [(p.relative_to(ROOT).as_posix(), content(p), False)
-                for p in sorted((FRONTEND / "dist").rglob("*")) if p.is_file()]
+    entries += [("frontend/site/" + p.relative_to(site).as_posix(), content(p), False)
+                for p in sorted(site.rglob("*")) if p.is_file() and p.suffix != ".pdb"]
 
     folder = out / name
     if folder.exists():

@@ -47,6 +47,17 @@ def test_option_id_resolves(catalog):
     assert catalog.resolve("deals", "deal-002").option.id == "deal-002"
 
 
+def test_name_hints_put_recent_names_first_and_leave_out_a_list_too_long_to_fit():
+    from app.catalog import Catalog, CatalogOption
+    many = [CatalogOption(f"crm-frep-{n}", "clients", f"Person {n:04d}", "Fund Client") for n in range(3000)]
+    small = [CatalogOption("co-1", "companies", "Fabrikam Inc", None)]
+    cat = Catalog(many + small)
+    hint = cat.name_hints(first=["crm-frep-2999", "gone-id", "crm-frep-42"])
+    assert hint.startswith("Names: Person 2999, Person 0042, ")
+    assert "Fabrikam Inc" in hint and "Person 0000" not in hint   # not the first few by the alphabet
+    assert Catalog(many).name_hints() == ""
+
+
 def test_match_selected_for_removal():
     selected = [Option(id="co-002", label="XYZ Finance"), Option(id="co-001", label="ABC Capital")]
     assert match_selected(selected, "xyz finance").id == "co-002"

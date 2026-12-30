@@ -429,14 +429,21 @@ Authorization: Bearer <token> and UUQID, and this body (the CRM's own format):
     where the clients are  found by themselves in answers such as
                            {"data": [{"IdFrep": 7729, "Name": "...", "CompanyName": "..."}]};
                            otherwise give the list's place (result.items), the number's field
-                           (IdFrep, contact.ClientNo) and the name's (Name, FirstName+LastName)
+                           (IdFrep, contact.ClientNo) and the name's (Name, FirstName+LastName;
+                           "A|B" uses B for an entry whose A is empty)
+                           A list of people (the CRM's fundreps: FirstName, MiddleName, LastName,
+                           FundName, Designation) is named after each person and described by
+                           fund and role, "Asha Rao" with "Fund Client · HDFC AMC, Fund Manager",
+                           so the people at one fund can be told apart, by voice too
   "Test" shows, for each address, what was found (how many, which fields, the first clients)
   and how many clients the merged list would hold. It changes nothing.
   "Load clients now" makes the Fund Client list exactly the merged lists: new clients are
   added, changed names updated, clients the CRM no longer lists removed. Each keeps the CRM's
   number (option id crm-frep-7729 or crm-comprep-1234), so it is sent as IdFrep 7729 or
   IdComprep 1234 with no entry in crm_ids.json. In the form a fund client shows "Fund Client"
-  under its name (with its company), a company exec its designation.
+  under its name (with its fund and role), a company exec its designation.
+  The voice assistant matches names against the list as it is now: a list loaded while
+  someone is speaking is used from their next sentence on. A middle name need not be said.
   The demo clients are hidden from the form while the lists are used (they are not deleted).
   An entry without a numeric id or a name is skipped and counted; a client in two lists of the
   same kind is listed once. If one address cannot be reached, refuses the key, or answers with

@@ -1,0 +1,4 @@
+If model has a problem in terms of performace 
+go to backend.env
+and delete the two lines 
+backend/.env: WHISPER_MODEL=base.en and OLLAMA_MODEL=qwen2.5:1.5b

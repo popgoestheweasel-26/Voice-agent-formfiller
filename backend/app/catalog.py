@@ -11,6 +11,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from functools import lru_cache
 from typing import Iterable, Literal
 
 from .schemas import Option
@@ -26,6 +27,10 @@ MIN_SCORE = 0.55   # below: not considered a candidate at all
 CLEAR_LEAD = 0.10  # a strong match must lead the runner-up by this much
 
 
+# Names are compared many thousands of times per utterance once the CRM's client list is loaded
+# (3,500+ names): the same words and names come back again and again, so their normalised forms
+# and word-to-word scores are kept (pure functions of their text; the caches are bounded).
+@lru_cache(maxsize=1 << 16)
 def normalize(text: str) -> str:
     t = text.lower().replace("&", " and ")
     t = re.sub(r"[^a-z0-9]+", " ", t)
@@ -33,24 +38,31 @@ def normalize(text: str) -> str:
 
 
 def core_tokens(text: str) -> list[str]:
-    return [w for w in normalize(text).split() if w not in _SUFFIXES and w not in _STOPWORDS]
+    return list(_core(text))
 
 
+@lru_cache(maxsize=1 << 16)
+def _core(text: str) -> tuple[str, ...]:
+    return tuple(w for w in normalize(text).split() if w not in _SUFFIXES and w not in _STOPWORDS)
+
+
+@lru_cache(maxsize=1 << 18)
 def _ratio(a: str, b: str) -> float:
     return SequenceMatcher(None, a, b).ratio()
 
 
-def score_text(query: str, candidate: str) -> float:
-    """Similarity in [0, 1] between what was heard and one candidate string."""
+def score_text(query: str, candidate: str, floor: float = 0.0) -> float:
+    """Similarity in [0, 1] between what was heard and one candidate string. With `floor`, a
+    score that cannot reach it is not worked out exactly (the result is then below `floor`)."""
     q_norm, c_norm = normalize(query), normalize(candidate)
     if not q_norm or not c_norm:
         return 0.0
     if q_norm == c_norm:
         return 1.0
-    qs, cs = set(core_tokens(query)), set(core_tokens(candidate))
+    qs, cs = set(_core(query)), set(_core(candidate))
     if qs and qs == cs:
         return 0.97
-    best = _ratio(q_norm, c_norm) * 0.9
+    best = 0.0
     if qs and cs:
         # How well each spoken token is covered by some candidate token (handles typos),
         # weighted by how much of the candidate the query accounts for.
@@ -60,6 +72,11 @@ def score_text(query: str, candidate: str) -> float:
             best = max(best, cover * (0.85 + 0.1 * min(1.0, len(qs) / len(cs))))
         else:
             best = max(best, cover * 0.75)
+    # The whole-text similarity, unless even its upper bounds cannot beat the word score.
+    bar = max(best, floor - 1e-4) if best < floor else best   # 1e-4: the score is rounded to 4 places
+    sm = SequenceMatcher(None, q_norm, c_norm)
+    if sm.real_quick_ratio() * 0.9 > bar and sm.quick_ratio() * 0.9 > bar:
+        best = max(best, sm.ratio() * 0.9)
     return round(min(best, 0.99), 4)
 
 
@@ -106,22 +123,35 @@ class Catalog:
             self._by_kind.setdefault(o.kind, []).append(o)
             self._by_id[o.id] = o
 
-    def name_hints(self, max_chars: int = 700) -> str:
+    def name_hints(self, max_chars: int = 700, first: Iterable[str] = ()) -> str:
         """Client and company names for Whisper's prompt, so unusual names ("Fabrikam",
-        "Granite Peak") are heard correctly. Whisper reads at most ~220 tokens of prompt, so
-        the list is capped; clients come first because they are named most often."""
-        names: list[str] = []
+        "Granite Peak") are heard correctly. Whisper reads at most ~220 tokens of prompt, so the
+        list is capped. `first` (option ids: say, the clients of the latest saved activities)
+        come first. Then each list in turn (clients, companies, deals) if all of it still fits:
+        of a list of thousands, the few dozen names that fit would be picked by the alphabet and
+        would only pull what is heard towards them."""
+        out, seen = "Names: ", set()
+
+        def short(o: CatalogOption) -> str:
+            return o.label.split(" - ")[0].strip()
+
+        def fits(names: list[str]) -> bool:
+            return len(out) + sum(len(n) + 2 for n in names) <= max_chars
+
+        def add(names: list[str]) -> None:
+            nonlocal out
+            for n in names:
+                if n and n.lower() not in seen and fits([n]):
+                    seen.add(n.lower())
+                    out += n + ", "
+
+        add([short(o) for o in (self._by_id.get(i) for i in first) if o is not None])
         for kind in ("clients", "companies", "deals"):
-            for o in sorted(self._by_kind.get(kind, []), key=lambda o: o.label):
-                n = o.label.split(" - ")[0].strip()
-                if n and n.lower() not in {x.lower() for x in names}:
-                    names.append(n)
-        out = "Names: "
-        for n in names:
-            if len(out) + len(n) + 2 > max_chars:
-                break
-            out += n + ", "
-        return out.rstrip(", ") + "." if names else ""
+            names = [n for n in dict.fromkeys(short(o) for o in sorted(self._by_kind.get(kind, []), key=lambda o: o.label))
+                     if n and n.lower() not in seen]
+            if names and fits(names):
+                add(names)
+        return out.rstrip(", ") + "." if seen else ""
 
     def get(self, option_id: str, kind: str | None = None) -> CatalogOption | None:
         o = self._by_id.get(option_id)
@@ -139,16 +169,19 @@ class Catalog:
             if query == o.id:
                 s = 1.0
             else:
-                s = max(score_text(query, m) for m in o.match_strings())
+                s = max(score_text(query, m, MIN_SCORE) for m in o.match_strings())
                 # Words from the description ("CFO, XYZ Finance") help tell same-named
                 # options apart, but alone they never make a confident match: saying only
                 # "XYZ Finance" must not silently select Michael Brown. Ask instead.
-                if s >= STRONG and not _names_said(query, o):
+                if s >= STRONG and not _names_said(query, o, person=kind == "clients"):
                     s = STRONG - 0.01
             if s >= MIN_SCORE:
                 scored.append(Scored(o, s))
         scored.sort(key=lambda x: (-x.score, x.option.label))
         return scored[:limit]
+
+    def options(self, kind: str) -> list[CatalogOption]:
+        return list(self._by_kind.get(kind, []))
 
     def type_ahead(self, kind: str, query: str, limit: int = 20) -> list[CatalogOption]:
         """The search box on the screen: options while the user types ("mich" finds Michael
@@ -190,11 +223,18 @@ class Catalog:
         return resolve_scored(scored)
 
 
-def _names_said(query: str, o) -> bool:  # noqa: ANN001
-    """True if the query contains the option's own name (label or an alias), fuzzily."""
+def _names_said(query: str, o, person: bool = False) -> bool:  # noqa: ANN001
+    """True if the query contains the option's own name (label or an alias), fuzzily. For a
+    client (a person), the middle name need not be said: "Vikram Mehta" is "Vikram K Mehta" or
+    "Vikram Kumar Mehta". The first and last words always must ("M&M Finance" needs its "M")."""
     said = core_tokens(query)
     for name in [o.label, *o.aliases]:
         toks = core_tokens(name)
+        if person and len(toks) >= 3:
+            inner = [t for t in toks[1:-1] if len(t) > 1]          # middle initials left out
+            toks = [toks[0], *inner, toks[-1]]
+            if len(toks) == 3:
+                toks = [toks[0], toks[2]]                         # one middle name left out
         if toks and all(any(t == w or SequenceMatcher(None, t, w).ratio() >= 0.8 for w in said) for t in toks):
             return True
     return False

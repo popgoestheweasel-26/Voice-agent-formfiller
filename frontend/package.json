@@ -1,37 +1,14 @@
 {
-  "name": "activity-voice-assistant",
+  "name": "activity-assistant-web-tests",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
+  "description": "Tests for the browser code of the ASP.NET Core site (ActivityAssistant.Web/wwwroot/js). Development only: the site itself needs no Node.",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && vite build",
-    "preview": "vite preview",
-    "test": "vitest run",
-    "typecheck": "tsc -b"
-  },
-  "dependencies": {
-    "@tiptap/extension-text-align": "^3.35.3",
-    "@tiptap/extensions": "^3.35.3",
-    "@tiptap/pm": "^3.35.3",
-    "@tiptap/react": "^3.35.3",
-    "@tiptap/starter-kit": "^3.35.3",
-    "lucide-react": "^1.96.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "zustand": "^5.1.1"
+    "test": "vitest run"
   },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.3.5",
-    "@testing-library/dom": "^10.4.2",
-    "@testing-library/react": "^16.3.3",
-    "@types/react": "^19.3.4",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.4.0",
     "jsdom": "^29.1.1",
-    "tailwindcss": "^4.3.5",
-    "typescript": "^7.1.2",
-    "vite": "^8.4.5",
     "vitest": "^5.1.2"
   }
 }

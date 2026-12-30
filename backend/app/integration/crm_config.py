@@ -409,6 +409,26 @@ def remove_record(option_id: str, request: Request) -> dict:
     return {"records": _records(request)}
 
 
+# ------------------------------------------------------------------------------- names the assistant learned
+class LearnedName(BaseModel):
+    kind: Literal["clients", "deals"]
+    heard: str = Field(min_length=1, max_length=200)
+
+
+@router.get("/learned-names", dependencies=[Depends(guard)])
+def learned_names(request: Request) -> dict:
+    """How the voice assistant heard names that people then chose from the list."""
+    return {"names": request.app.state.db.learned_names()}
+
+
+@router.delete("/learned-names", dependencies=[Depends(guard)])
+def forget_learned_name(body: LearnedName, request: Request) -> dict:
+    if not request.app.state.db.forget_name(body.kind, body.heard):
+        raise HTTPException(404, "no such learned name")
+    _reload_catalog(request)
+    return {"names": request.app.state.db.learned_names()}
+
+
 # ------------------------------------------------------------------------------- the CRM's client list
 def _clients(request: Request) -> crm_clients.ClientSync:
     sync = getattr(request.app.state, "crm_client_sync", None)

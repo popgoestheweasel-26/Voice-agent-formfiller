@@ -30,3 +30,21 @@ def test_form_assistant_ignores_audio_while_filling_the_form():
         await asyncio.sleep(0)
 
     asyncio.run(go())
+
+
+def test_a_voice_session_takes_a_reloaded_list_and_the_latest_names():
+    from dataclasses import replace
+
+    from app.catalog import Catalog, CatalogOption
+    from app.config import get_settings
+    from app.voice_ws import VoiceSession
+
+    old = Catalog([CatalogOption("cli-1", "clients", "Demo Client")])
+    new = Catalog([CatalogOption(f"crm-frep-{n}", "clients", f"Person {n:04d}") for n in range(3000)])
+    current = {"catalog": old}
+    s = VoiceSession(ws=None, settings=replace(get_settings(), whisper_name_hints=True), catalog=old,  # type: ignore[arg-type]
+                     providers=None, catalog_source=lambda: current["catalog"], recent_ids=lambda: ["crm-frep-7"])
+    assert s.hint == "Names: Demo Client."
+    current["catalog"] = new                                   # "Load clients now" while the session is open
+    s._use_current_lists()
+    assert s.catalog is new and s.hint == "Names: Person 0007."

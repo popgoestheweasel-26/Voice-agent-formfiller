@@ -1,0 +1,161 @@
+/* The Activity form and the review dialog. */
+
+.aa-form {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 26px 40px;
+    padding: 30px 28px 36px;
+}
+.aa-span-2 { grid-column: 1 / -1; }
+@media (max-width: 767px) {
+    .aa-form { grid-template-columns: 1fr; padding: 20px 16px; gap: 22px; }
+}
+
+.aa-field { scroll-margin-top: 90px; min-width: 0; }
+.aa-label-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 28px;
+    margin-bottom: 6px;
+}
+.aa-label { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 15px; color: #1f2937; margin: 0; }
+.aa-req { color: #dc2626; margin-left: 1px; }
+.aa-voice-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    border-radius: 999px;
+    background: var(--aa-voice-soft);
+    color: #6d28d9;
+    font-size: 11px;
+    font-weight: 500;
+    padding: 1px 8px;
+}
+.aa-check { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; font-size: 15px; color: #1f2937; cursor: pointer; margin: 0; }
+.aa-check input { width: 16px; height: 16px; accent-color: var(--aa-navy); }
+.aa-check-lg { gap: 10px; }
+
+.aa-control { border-radius: var(--aa-radius); transition: box-shadow 0.2s; }
+.aa-field.is-missing .aa-control { box-shadow: 0 0 0 2px #fca5a5; }
+.aa-field.needs-attention .aa-control { box-shadow: 0 0 0 2px #fcd34d; }
+
+/* A field just filled by voice: a violet glow that fades out. */
+@keyframes aa-voice-flash {
+    0% { box-shadow: 0 0 0 0 rgb(124 58 237 / 0.55); background-color: rgb(237 233 254 / 0.9); }
+    100% { box-shadow: 0 0 0 10px rgb(124 58 237 / 0); background-color: transparent; }
+}
+.aa-flash { animation: aa-voice-flash 1.6s ease-out; }
+
+.aa-note { margin: 5px 0 0; font-size: 12px; display: flex; align-items: center; gap: 4px; }
+.aa-note-attention { color: #b45309; }
+.aa-note-missing { color: #dc2626; }
+.aa-note-hint { color: #b45309; }
+
+/* Files */
+.aa-files { display: flex; align-items: center; gap: 12px; border: 1px solid var(--aa-border); border-radius: var(--aa-radius); padding: 10px 14px; }
+.aa-files-btn { display: inline-flex; align-items: center; gap: 6px; border: 1px solid #a3a3a3; }
+.aa-file-list { display: flex; flex-wrap: wrap; gap: 8px; list-style: none; padding: 0; margin: 8px 0 0; }
+.aa-file { display: inline-flex; align-items: center; gap: 4px; background: #f1f5f9; border-radius: 4px; padding: 3px 4px 3px 9px; font-size: 14px; }
+.aa-file-remove { border: 0; background: none; border-radius: 4px; padding: 0 3px; line-height: 1; }
+.aa-file-remove:hover { background: #e2e8f0; }
+
+/* The microphone button in the form. */
+.aa-mic-btn {
+    display: grid;
+    place-items: center;
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    border: 0;
+    background: #e5e7eb;
+    color: #111827;
+    font-size: 24px;
+    transition: background 0.15s, box-shadow 0.15s;
+}
+.aa-mic-btn:hover { background: #d1d5db; }
+.aa-mic-btn.is-on { background: var(--aa-voice); color: #fff; box-shadow: 0 8px 20px rgb(124 58 237 / 0.35); }
+
+/* Notes / Transcription */
+.aa-tabs .nav-link { color: #4b5563; font-size: 15px; padding: 9px 26px; }
+.aa-tabs .nav-link.active { font-weight: 600; color: #111827; }
+.aa-tab-content { padding-top: 12px; }
+.aa-transcription {
+    min-height: 260px;
+    white-space: pre-wrap;
+    border: 1px solid var(--aa-border);
+    border-radius: var(--aa-radius);
+    padding: 18px 22px;
+    font-size: 15px;
+    line-height: 1.6;
+    color: #1f2937;
+}
+
+/* Notes editor */
+.aa-editor { border: 1px solid var(--aa-border); border-radius: var(--aa-radius); overflow: hidden; }
+.aa-editor-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; background: #f3f4f6; border-bottom: 1px solid var(--aa-border); padding: 8px 10px; }
+.aa-editor-btn {
+    display: grid;
+    place-items: center;
+    width: 36px;
+    height: 32px;
+    border: 1px solid var(--aa-border);
+    border-radius: 4px;
+    background: #fff;
+    color: #374151;
+}
+.aa-editor-btn:hover { background: #f9fafb; }
+.aa-editor-btn.active { background: #e5e7eb; }
+.aa-editor-sep { width: 1px; height: 22px; background: #d1d5db; margin: 0 3px; }
+.aa-editor-content {
+    min-height: 220px;
+    max-height: 420px;
+    overflow: auto;
+    padding: 18px 22px;
+    font-size: 15px;
+    line-height: 1.6;
+    outline: none;
+    color: #1f2937;
+}
+.aa-editor-content.is-empty::before { content: attr(data-placeholder); color: #94a3b8; font-style: italic; pointer-events: none; }
+.aa-editor-content p { margin: 0 0 0.6em; }
+.aa-editor-content ul, .aa-editor-content ol { padding-left: 1.4em; margin: 0 0 0.6em; }
+.aa-editor-content h3 { font-size: 1.1em; font-weight: 600; margin: 0.6em 0 0.3em; }
+.aa-editor-content h4 { font-size: 1em; font-weight: 600; margin: 0.5em 0 0.3em; }
+.aa-editor-content blockquote { border-left: 3px solid #cbd5e1; padding-left: 0.8em; color: #475569; }
+.aa-editor-content a { color: var(--aa-blue); text-decoration: underline; }
+
+.aa-saved {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: #ecfdf5;
+    color: #065f46;
+    border-bottom: 1px solid #a7f3d0;
+    padding: 10px 28px;
+    font-size: 14px;
+}
+
+/* Review dialog */
+.aa-review-msg { display: flex; align-items: flex-start; gap: 6px; border-radius: var(--aa-radius); padding: 8px 12px; font-size: 14px; margin-bottom: 14px; }
+.aa-review-ok { background: #ecfdf5; color: #047857; }
+.aa-review-bad { background: #fef2f2; color: #b91c1c; }
+.aa-review-info { background: #f0f9ff; color: #075985; margin-top: 12px; }
+.aa-review-list { margin: 0; }
+.aa-review-row { display: flex; align-items: flex-start; gap: 16px; padding: 9px 4px; border-bottom: 1px solid #f1f1f1; }
+.aa-review-row.has-problem { background: rgb(254 242 242 / 0.6); }
+.aa-review-row dt { width: 200px; flex-shrink: 0; font-size: 14px; font-weight: 500; color: #4b5563; }
+.aa-review-row dd { flex: 1; margin: 0; font-size: 14px; color: #111827; white-space: pre-wrap; }
+.aa-review-problem { display: block; font-size: 12px; color: #dc2626; }
+.aa-review-edit { border: 0; background: none; color: #6b7280; border-radius: 4px; padding: 2px 6px; }
+.aa-review-edit:hover { background: #f3f4f6; }
+.aa-src { margin-left: 6px; border-radius: 3px; padding: 0 4px; font-size: 10px; font-weight: 500; }
+.aa-src-ai { background: var(--aa-voice-soft); color: #6d28d9; }
+.aa-src-manual { background: #e5e7eb; color: #374151; }
+.aa-src-default { background: #f3f4f6; color: #6b7280; }
+.aa-review-details { border: 1px solid var(--aa-line); border-radius: var(--aa-radius); padding: 8px 12px; margin-top: 12px; font-size: 14px; }
+.aa-review-details summary { font-weight: 500; color: #374151; cursor: pointer; }
+.aa-review-details p { margin: 6px 0 0; white-space: pre-wrap; color: #1f2937; }
+.aa-review-error { margin-top: 12px; color: #dc2626; font-size: 14px; }
+@media (max-width: 575px) { .aa-review-row dt { width: 120px; } }

@@ -68,6 +68,13 @@ ID_FIELDS = {
 NAME_FIELDS = ("Name", "FundName", "FundClientName", "ClientName", "FrepName", "ComprepName", "ContactName",
                "FullName", "DisplayName", "Text", "Label", "Title")
 DESCRIPTION_FIELDS = ("CompanyName", "Company", "FundHouse", "Organisation", "Organization", "Firm", "Designation")
+# A fund rep or a company exec is a person at a firm. When the answer gives the person's own name,
+# that is the client's name, and the firm and the role describe them: "Asha Rao", "Fund Client ·
+# HDFC AMC, Fund Manager". Named after the firm instead, every person at one fund looked the same
+# ("HDFC AMC" five times), so neither the voice assistant nor a person could tell them apart.
+PERSON_FIELDS = ("FrepName", "ComprepName", "ContactName", "FullName", "PersonName")
+ORG_FIELDS = ("FundName", "FundDisplayName", "CompanyName", "Company", "FundHouse", "Organisation", "Organization", "Firm")
+ROLE_FIELDS = ("Designation", "Title", "Role", "JobTitle")
 
 
 class ClientListError(Exception):
@@ -214,14 +221,18 @@ def _value(item: Any, path: str) -> Any:
     return v
 
 
-def _text(item: Any, spec: str) -> str | None:
-    """A field as text; "FirstName+LastName" joins several with spaces."""
-    parts = []
-    for path in spec.split("+"):
-        v = _value(item, path)
-        if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip():
-            parts.append(" ".join(str(v).split()))
-    return " ".join(parts) or None
+def _text(item: Any, spec: str, sep: str = " ") -> str | None:
+    """A field as text. "FirstName+LastName" joins several (with `sep`: spaces for a name, ", "
+    for a description); "A|B" uses B for an entry whose A is empty."""
+    for alternative in spec.split("|"):
+        parts = []
+        for path in alternative.split("+"):
+            v = _value(item, path)
+            if isinstance(v, (str, int, float)) and not isinstance(v, bool) and str(v).strip():
+                parts.append(" ".join(str(v).split()))
+        if parts:
+            return sep.join(parts)
+    return None
 
 
 def find_list(data: Any, path: str) -> tuple[list, str]:
@@ -264,15 +275,43 @@ def _detect(items: list, candidates: tuple[str, ...]) -> str | None:
     return None
 
 
+def _detect_filled(items: list, candidates: tuple[str, ...]) -> str | None:
+    """Like _detect, but the field must also hold text in at least half of the first entries
+    (a field that is always there but always null says nothing)."""
+    sample = [i for i in items[:50] if isinstance(i, dict)]
+    for c in candidates:
+        hits = [i for i in sample if c.lower() in _lower_keys(i) and _text(i, _lower_keys(i)[c.lower()])]
+        if sample and len(hits) * 2 >= len(sample):
+            return _lower_keys(hits[0])[c.lower()]
+    return None
+
+
+def _person_fields(items: list) -> tuple[str | None, str | None]:
+    """(name, description) when the entries are people: the person's own name (with the firm's
+    name for an entry that has none), and the firm and the role. (None, None) otherwise."""
+    person = _detect_filled(items, PERSON_FIELDS)
+    if not person:
+        first, last = _detect_filled(items, ("FirstName",)), _detect_filled(items, ("LastName",))
+        if first or last:
+            middle = _detect(items, ("MiddleName",))
+            person = "+".join(f for f in (first or _detect(items, ("FirstName",)), middle,
+                                          last or _detect(items, ("LastName",))) if f)
+    if not person:
+        return None, None
+    org, role = _detect_filled(items, ORG_FIELDS), _detect_filled(items, ROLE_FIELDS)
+    name = f"{person}|{org}" if org else person
+    return name, "+".join(f for f in (org, role) if f) or None
+
+
 def parse_clients(data: Any, src: dict) -> dict:
     """The answer turned into clients: {rows: [(crm_id, name, description)], skipped, detected}."""
     items, where = find_list(data, src.get("list_path", ""))
     kind = src.get("client_type", "fund")
     id_field = src.get("id_field", "").strip() or _detect(items, ID_FIELDS[kind])
-    name_field = src.get("name_field", "").strip() or _detect(items, NAME_FIELDS)
-    if not name_field and _detect(items, ("FirstName",)) and _detect(items, ("LastName",)):
-        name_field = f"{_detect(items, ('FirstName',))}+{_detect(items, ('LastName',))}"
-    desc_field = src.get("description_field", "").strip() or _detect(items, DESCRIPTION_FIELDS)
+    person_name, person_desc = _person_fields(items)
+    name_field = src.get("name_field", "").strip() or person_name or _detect(items, NAME_FIELDS)
+    desc_field = src.get("description_field", "").strip() or \
+        (person_desc if name_field == person_name else None) or _detect(items, DESCRIPTION_FIELDS)
     if desc_field == name_field:
         desc_field = None
     if not id_field or not name_field:
@@ -298,7 +337,10 @@ def parse_clients(data: Any, src: dict) -> dict:
             skipped["repeated"] += 1
             continue
         seen.add(crm_id)
-        rows.append((crm_id, name[:150], (_text(item, desc_field) or "")[:150] if desc_field else ""))
+        desc = (_text(item, desc_field, ", ") or "") if desc_field else ""
+        if desc == name or desc.startswith(name + ", "):
+            desc = desc[len(name) + 2:]          # named after its fund: the fund is not said twice
+        rows.append((crm_id, name[:150], desc[:150]))
     if len(rows) > MAX_CLIENTS:
         raise ClientListError(f"the answer holds {len(rows)} clients; at most {MAX_CLIENTS} can be loaded")
     return {"rows": rows, "found": len(items), "skipped": {k: v for k, v in skipped.items() if v},

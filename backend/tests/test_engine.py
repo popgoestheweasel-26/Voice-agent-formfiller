@@ -35,7 +35,7 @@ async def test_complete_activity_in_one_sentence():
     assert s.fund_client.id == "cli-011"          # qualifier picked the ABC Technologies Rahul
     assert s.deal.id == "deal-005"
     assert (s.date, s.time, s.activity_format) == ("2026-12-23", "15:00", "Call")
-    assert s.topic == "Enterprise Software Deal"
+    assert s.topic == ""                          # the deal's name is the deal, not also the topic
     assert s.companies == []                      # ABC Technologies was only the client's firm
     assert "pricing" in s.notes_html
     assert "Rahul Sharma" in out.reply and out.state == "listening"
@@ -287,10 +287,13 @@ async def test_a_written_meeting_is_never_stored_as_free_text():
     assert browser.state.activity_format == "Call" and browser.state.sources["activity_format"] == "default"
 
 
-async def test_relaxed_mode_keeps_unknown_names():
+async def test_a_name_not_in_the_list_is_never_filled_in_relaxed_mode_either():
+    # Rule 1: the assistant never makes a client up. Filled as text, every misheard name
+    # looked like a new fund client.
     browser, eng = make(FakeLLM(blank(fund_client={"name": "Acme Ventures", "qualifier": None})), strict=False)
-    await eng.handle("I met with Acme Ventures")
-    assert browser.state.fund_client.label == "Acme Ventures"
+    out = await eng.handle("I met with Acme Ventures")
+    assert browser.state.fund_client is None
+    assert "couldn't find Acme Ventures" in out.reply
 
 
 async def test_note_sentences_not_said_are_dropped():
@@ -321,14 +324,14 @@ async def test_file_request_points_to_the_field_without_touching_files():
     assert browser.patches == [] and llm.calls == []
 
 
-async def test_relaxed_mode_accepts_new_values_but_still_asks_and_never_invents():
+async def test_relaxed_mode_accepts_any_format_but_list_fields_only_from_the_list():
     llm = FakeLLM(blank(fund_client={"name": "Rahul Sharma", "qualifier": None}, activity_format="Lunch",
                         companies_add=["Zentrix Labs"], topic="Budget planning", deal="Project Unicorn"))
     browser, eng = make(llm, strict=False)
     out = await eng.handle("Lunch with Rahul Sharma, we discussed Zentrix Labs.")
     s = browser.state
     assert s.activity_format == "Lunch"                                   # any format accepted
-    assert [c.label for c in s.companies] == ["Zentrix Labs"]            # name not in the list accepted
+    assert s.companies == [] and "couldn't find Zentrix Labs" in out.reply  # not in the list: left out
     assert s.topic == "" and s.deal is None                              # never said -> not filled
     assert s.fund_client is None and out.kind == "clarification"         # two real Rahul Sharmas -> asks
 
@@ -389,13 +392,154 @@ async def test_topic_copied_into_deal_and_sentence_copied_into_notes_are_dropped
     assert s.notes_html == ""                   # nothing beyond the fields already filled
 
 
-async def test_named_deals_are_kept():
+async def test_named_deals_are_kept_and_a_deal_not_in_the_list_is_left_out():
     browser, eng = make(FakeLLM(blank(deal="the widget deal")), strict=False)
-    await eng.handle("Tag it with the widget deal.")
-    assert browser.state.deal.label.lower().endswith("widget deal")
+    out = await eng.handle("Tag it with the widget deal.")
+    assert browser.state.deal is None and "couldn't find the widget deal" in out.reply
     browser, eng = make(FakeLLM(blank(deal="Contoso series C")), strict=False)
-    await eng.handle("It was about Contoso series C.")
-    assert "contoso" in browser.state.deal.label.lower()   # "series C" counts as naming a deal
+    out = await eng.handle("It was about Contoso series C.")      # "series C" counts as naming a deal
+    assert "Did you mean Contoso Ltd - Series C Placement" in out.reply   # part of its name: asked
+    await eng.handle("Yes")
+    assert browser.state.deal.id == "deal-001"
+
+
+def learning(llm, strict=True):  # noqa: ANN001, ANN201
+    browser, eng = make(llm, strict=strict)
+    learned: list[tuple[str, str, str]] = []
+    eng.learn = lambda kind, heard, oid: learned.append((kind, heard, oid))
+    return browser, eng, learned
+
+
+async def test_a_name_chosen_after_a_question_is_learned():
+    browser, eng, learned = learning(FakeLLM(blank(fund_client={"name": "Rahul Sharmah", "qualifier": None})))
+    await eng.handle("I had a call with Rahul Sharmah.")
+    assert browser.state.fund_client is None
+    await eng.handle("The one from Mumbai.")
+    assert browser.state.fund_client.id == "cli-011"
+    assert learned == [("clients", "Rahul Sharmah", "cli-011")]
+
+
+async def test_a_name_chosen_in_the_dropdown_after_it_was_not_found_is_learned():
+    from app.schemas import Option
+    browser, eng, learned = learning(FakeLLM(blank(fund_client={"name": "Vikram Meera", "qualifier": None})))
+    out = await eng.handle("I had a call with Vikram Meera.")
+    assert browser.state.fund_client is None and "couldn't find Vikram Meera" in out.reply
+    browser.state.fund_client = Option(id="cli-001", label="ABC Capital")      # picked by hand
+    eng.note_manual_edits(["fund_client"])
+    assert learned == [("clients", "Vikram Meera", "cli-001")]
+    eng.note_manual_edits(["fund_client"])                                     # learned once only
+    assert len(learned) == 1
+
+
+async def test_a_correction_of_the_assistants_choice_is_learned_but_a_name_heard_exactly_is_not():
+    from app.catalog import Catalog, CatalogOption
+    from app.schemas import Option
+    browser, eng, learned = learning(FakeLLM(blank(fund_client={"name": "Vikram Meera", "qualifier": None})))
+    options = [o if o.id != "cli-001" else CatalogOption(o.id, o.kind, o.label, o.sublabel, ("vikram meera",))
+               for kind in ("clients", "deals", "companies", "research") for o in _catalog().options(kind)]
+    eng.use_catalog(Catalog(options))                                          # learned earlier: cli-001
+    await eng.handle("I had a call with Vikram Meera.")
+    assert browser.state.fund_client.id == "cli-001"
+    browser.state.fund_client = Option(id="cli-002", label="ABC Capital Management")   # the person corrects it
+    eng.note_manual_edits(["fund_client"])
+    assert learned == [("clients", "Vikram Meera", "cli-002")]
+    browser, eng, learned = learning(FakeLLM(blank(fund_client={"name": "ABC Capital", "qualifier": None})))
+    await eng.handle("I had a call with ABC Capital.")
+    browser.state.fund_client = Option(id="cli-002", label="Other Client")
+    eng.note_manual_edits(["fund_client"])
+    assert learned == []                        # "ABC Capital" is a client's own name: that one is meant
+
+
+def test_learned_names_are_used_to_find_the_client_and_can_be_forgotten(tmp_path):
+    from app.db import Database
+    db = Database(tmp_path / "a.db")
+    db.learn_name("clients", "Vikram Meera", "cli-001")
+    r = db.load_catalog().resolve("clients", "vikram meera")
+    assert r.status == "matched" and r.option.id == "cli-001"
+    db.learn_name("clients", "Vikram Meera", "cli-002")                        # the latest choice counts
+    assert db.load_catalog().resolve("clients", "Vikram Meera").option.id == "cli-002"
+    assert [n["option_id"] for n in db.learned_names()] == ["cli-002"]
+    assert db.forget_name("clients", "VIKRAM  meera") is True
+    assert db.load_catalog().resolve("clients", "Vikram Meera").status != "matched"
+
+
+CALL_ABOUT_DEAL = "I had a call with ABC Capital today about the enterprise software deal."
+
+
+async def test_a_deal_name_copied_into_the_topic_is_not_kept_twice():
+    browser, eng = make(FakeLLM(blank(
+        fund_client={"name": "ABC Capital", "qualifier": None}, deal="enterprise software deal",
+        date="today", topic="Enterprise Software Deal", activity_format="Call")), strict=False)
+    await eng.handle(CALL_ABOUT_DEAL)
+    s = browser.state
+    assert s.deal.id == "deal-005"
+    assert s.topic == ""
+
+
+async def test_the_rest_of_a_topic_stays_when_the_deal_name_is_taken_out():
+    text = "I had a call with ABC Capital about Q3 pricing for the enterprise software deal."
+    browser, eng = make(FakeLLM(blank(
+        fund_client={"name": "ABC Capital", "qualifier": None}, deal="enterprise software deal",
+        topic="Q3 Pricing For The Enterprise Software Deal", activity_format="Call")), strict=False)
+    await eng.handle(text)
+    s = browser.state
+    assert s.deal.id == "deal-005"
+    assert s.topic == "Q3 Pricing"
+
+
+async def test_a_separate_topic_and_deal_are_both_kept():
+    text = "I had a call with ABC Capital about Q3 pricing for the enterprise software deal."
+    browser, eng = make(FakeLLM(blank(
+        fund_client={"name": "ABC Capital", "qualifier": None}, deal="enterprise software deal",
+        topic="Q3 Pricing", activity_format="Call")), strict=False)
+    await eng.handle(text)
+    assert browser.state.deal.id == "deal-005" and browser.state.topic == "Q3 Pricing"
+
+
+async def test_a_name_called_the_topic_is_the_topic_not_a_deal_tag():
+    browser, eng = make(FakeLLM(blank(deal="Northwind IPO", topic="Northwind IPO")), strict=False)
+    await eng.handle("The topic is the Northwind IPO.")
+    assert browser.state.topic == "Northwind IPO"
+    assert browser.state.deal is None
+
+
+async def test_asking_for_both_fills_both():
+    browser, eng = make(FakeLLM(blank(deal="Northwind IPO", topic="Northwind IPO")), strict=False)
+    await eng.handle("The topic is the Northwind IPO, and tag it with the Northwind IPO deal.")
+    assert browser.state.topic == "Northwind IPO"
+    assert browser.state.deal.id == "deal-002"
+
+
+async def test_a_topic_repeating_the_deal_already_in_the_form_is_not_added():
+    llm = FakeLLM(blank(deal="enterprise software deal"),
+                  blank(topic="Enterprise Software Deal"))
+    browser, eng = make(llm, strict=False)
+    await eng.handle("Tag the enterprise software deal.")
+    assert browser.state.deal.id == "deal-005"
+    await eng.handle("It was about the enterprise software deal.")
+    assert browser.state.topic == ""
+
+
+async def test_a_topic_that_only_shares_the_company_name_with_the_deal_stays():
+    llm = FakeLLM(blank(deal="enterprise software deal"),
+                  blank(topic="ABC Technologies Roadmap"))
+    browser, eng = make(llm, strict=False)
+    await eng.handle("Tag the enterprise software deal.")
+    await eng.handle("We talked about the ABC Technologies roadmap.")
+    assert browser.state.topic == "ABC Technologies Roadmap"
+
+
+async def test_a_reloaded_list_is_used_from_the_next_utterance():
+    from app.catalog import Catalog, CatalogOption
+    llm = FakeLLM(blank(fund_client={"name": "Asha Rao", "qualifier": None}),
+                  blank(fund_client={"name": "Asha Rao", "qualifier": None}))
+    browser, eng = make(llm)
+    await eng.handle("I had a call with Asha Rao.")
+    assert browser.state.fund_client is None                     # not in the list yet
+    eng.use_catalog(Catalog([*_catalog()._by_kind["clients"],   # noqa: SLF001
+                             CatalogOption("crm-frep-501", "clients", "Asha Rao", "Fund Client · HDFC AMC")]))
+    await eng.handle("I had a call with Asha Rao.")
+    assert browser.state.fund_client.id == "crm-frep-501"
 
 
 async def test_a_sentence_that_is_only_a_note_is_kept():

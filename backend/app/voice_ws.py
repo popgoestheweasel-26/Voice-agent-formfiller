@@ -34,9 +34,10 @@ import asyncio
 import json
 import logging
 import re
+import time
 import uuid
 from datetime import date
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import WebSocket, WebSocketDisconnect
 
@@ -54,6 +55,7 @@ MAX_AUDIO_FRAME = 64 * 1024
 MAX_TEXT_FRAME = 512 * 1024
 MAX_TYPED_CHARS = 1500
 FRONTEND_TIMEOUT_S = 10.0
+HINT_REFRESH_S = 60.0   # how often the names Whisper expects are taken again
 
 
 _WORD = re.compile(r"[a-z0-9']+")
@@ -108,10 +110,19 @@ def is_own_echo(heard: str, reply: str, played_s: float | None = None, total_s: 
 
 
 class VoiceSession:
-    def __init__(self, ws: WebSocket, settings: Settings, catalog: Catalog, providers: Providers):
+    def __init__(self, ws: WebSocket, settings: Settings, catalog: Catalog, providers: Providers,
+                 catalog_source: Callable[[], Catalog] | None = None,
+                 recent_ids: Callable[[], list[str]] | None = None,
+                 learn: Callable[[str, str, str], None] | None = None):
         self.ws = ws
         self.settings = settings
         self.catalog = catalog
+        # The lists can be reloaded while a session is open (the CRM's clients, Configuration
+        # tab): each turn takes the current ones, so a client loaded a minute ago can be named.
+        self._catalog_source = catalog_source
+        self._recent_ids = recent_ids
+        self._learn = learn       # remember how a name was heard when the person chose it
+        self._hint_at = 0.0
         self.providers = providers
         self.state = FormSnapshot()
         self.today = date.today()
@@ -124,10 +135,34 @@ class VoiceSession:
         self._barge_at: tuple[float | None, float | None] = (None, None)
         self.engine: Engine | None = None
         self.speech = None
-        self.hint = catalog.name_hints() if catalog is not None and settings.whisper_name_hints else None
+        self.hint: str | None = None
+        self._refresh_hint()
         self.segmenter = Segmenter(VadConfig(end_silence_ms=settings.end_silence_ms,
                                              max_utterance_s=settings.max_utterance_s))
         self.segmenter.set_sensitivity(settings.mic_sensitivity)
+
+    def _refresh_hint(self) -> None:
+        """Names Whisper is told to expect: those of the latest activities first."""
+        self._hint_at = time.monotonic()
+        if self.catalog is None or not self.settings.whisper_name_hints:
+            self.hint = None
+            return
+        try:
+            recent = self._recent_ids() if self._recent_ids else []
+        except Exception:  # noqa: BLE001 - the hint is an aid; without it speech still works
+            log.exception("recent names could not be read")
+            recent = []
+        self.hint = self.catalog.name_hints(first=recent) or None
+
+    def _use_current_lists(self) -> None:
+        current = self._catalog_source() if self._catalog_source else self.catalog
+        if current is not None and current is not self.catalog:
+            self.catalog = current
+            if self.engine is not None:
+                self.engine.use_catalog(current)
+            self._refresh_hint()
+        elif time.monotonic() - self._hint_at > HINT_REFRESH_S:
+            self._refresh_hint()                  # an activity saved since: its names come first
 
     # ------------------------------------------------------- FrontendPort
     def current_state(self) -> FormSnapshot:
@@ -205,7 +240,7 @@ class VoiceSession:
                               "message": f"{llm_health.detail}. Voice and typed input will not be processed until it is fixed; your form is unchanged."})
 
         self.engine = Engine(self.catalog, self, llm, lambda: self.today,
-                             strict=self.settings.strict_validation, mode=interaction)
+                             strict=self.settings.strict_validation, mode=interaction, learn=self._learn)
         greet = self.engine.greeting()                     # "Hello." (guided mode: and its first question)
         await self._send({"type": "assistant", "text": greet.reply, "kind": greet.kind})
         await self._state("listening")
@@ -319,6 +354,7 @@ class VoiceSession:
             text = f"Switched to {payload} mode. {q or ''}".strip()
             await self._send({"type": "assistant", "text": text, "kind": "question" if q else "info"})
             return
+        self._use_current_lists()
         if kind == "audio":
             await self._state("transcribing")
             try:

@@ -3,24 +3,24 @@
 This guide sets up one Linux server that runs everything:
 - speech-to-text (Whisper)
 - understanding (Ollama)
-- speech output (Piper)
-- the web app, with the Activity form and the separate Meeting notes recorder
+- speech output (the Kokoro voice, with Piper as a backup)
+- the web screen (ASP.NET Core MVC), with the Activity form, the separate Meeting notes recorder and the Configuration tab
 
 Users open it in a browser on phone or laptop. Their devices only send microphone audio and play replies, so they need no installation and no special hardware.
 
 ```
-Phone / laptop browser ──HTTPS + WebSocket──► Caddy (443) ──► FastAPI backend (127.0.0.1:8000)
-                                                │                 ├─ Whisper large-v3-turbo (GPU)
-                                                │                 ├─ Piper voice (CPU)
-                                                │                 └─► Ollama qwen3:8b (127.0.0.1:11434, GPU)
-                                                └─ built frontend (static files)
+Phone / laptop browser ──HTTPS + WebSocket──► Caddy (443) ── /api, /ws ──► FastAPI backend (127.0.0.1:8000)
+                                                │                            ├─ Whisper large-v3-turbo (GPU)
+                                                │                            ├─ Kokoro voice, Piper as backup (CPU)
+                                                │                            └─► Ollama qwen3:8b (127.0.0.1:11434, GPU)
+                                                └── pages ──► web screen, ASP.NET Core (127.0.0.1:5080)
 ```
 
-Only Caddy is reachable from the internet. Ollama and the backend listen on 127.0.0.1 only.
+Only Caddy is reachable from the internet. Ollama, the backend and the web screen listen on 127.0.0.1 only. Voice and meeting audio go from Caddy to the backend directly, so they do not pass through the web screen, and restarting the web screen does not interrupt them.
 
 The configuration files referred to below are in [`deploy/`](../deploy).
 
-**Quicker route:** the deployment package (`python deploy/package/make_package.py`, then its `START-HERE.txt`) contains [`deploy/install-linux.sh`](../deploy/install-linux.sh). That script runs steps 2 and 4–11 for you, with the screen pre-built, so the server needs no Node. For a Windows server, use [`deploy/windows/install.ps1`](../deploy/windows/install.ps1). The API for other applications is described in [`deploy/package/API.txt`](../deploy/package/API.txt).
+**Quicker route:** the deployment package (`python deploy/package/make_package.py`, then its `START-HERE.txt`) contains [`deploy/install-linux.sh`](../deploy/install-linux.sh). That script runs steps 2 and 4–11 for you, with the web screen pre-built, so the server needs only the ASP.NET Core runtime (the script installs it), not the .NET SDK. For a Windows server, use [`deploy/windows/install.ps1`](../deploy/windows/install.ps1). The API for other applications is described in [`deploy/package/API.txt`](../deploy/package/API.txt).
 
 ---
 
@@ -34,12 +34,12 @@ The configuration files referred to below are in [`deploy/`](../deploy).
 | Disk | 100 GB SSD | 60 GB SSD |
 | OS | Ubuntu 24.04 LTS | Ubuntu 24.04 LTS |
 | Speed per spoken sentence | ~1–2 s (estimate) | ~6–10 s |
-| Models | `qwen3:8b` + Whisper `large-v3-turbo` | `qwen2.5:3b` + Whisper `small` (int8, CPU) |
+| Models | `qwen3:8b` + Whisper `large-v3-turbo` | `qwen2.5:3b` + Whisper `small.en` (int8, CPU) |
 
 On the GPU server, GPU memory use is about 9–10 GB:
 - `qwen3:8b`: about 6 GB, plus about 0.6 GB per parallel conversation slot
 - Whisper `large-v3-turbo` in float16: about 2.5 GB
-- Piper runs on the CPU
+- the voice (Kokoro, or the Piper backup) runs on the CPU and uses no GPU memory
 
 You also need:
 - **a domain name**, such as `assistant.yourcompany.com`, with a DNS **A record** pointing to the server's IP address
@@ -111,10 +111,15 @@ echo "LD_LIBRARY_PATH=$LIBS" > /etc/activity-assistant/cuda.env
 ```bash
 cd /opt/activity-assistant/backend
 sudo -u activity HF_HOME=$PWD/models/.hf .venv/bin/python -m app.download_models large-v3-turbo
-#   CPU-only server:  ... -m app.download_models small
+#   CPU-only server:  ... -m app.download_models small.en
 ```
 
-This downloads Whisper `large-v3-turbo` (1.6 GB) and the Piper voice `en_US-lessac-medium` (63 MB) into `backend/models/`. After this the server needs no internet for AI; the service runs with `HF_HUB_OFFLINE=1`.
+This downloads into `backend/models/`:
+- Whisper `large-v3-turbo` (1.6 GB)
+- the Kokoro voice: `kokoro/kokoro-v1.0.int8.onnx` (92 MB) and `kokoro/voices-v1.0.bin` (28 MB), from the kokoro-onnx releases on GitHub. Both files are checked against a SHA-256 checksum; a damaged or changed download is refused.
+- the Piper voice `en_US-lessac-medium` (63 MB), the backup voice
+
+The server must be able to reach `huggingface.co` and `github.com` during this step. After this the server needs no internet for AI; the service runs with `HF_HUB_OFFLINE=1`. Running the command again downloads only what is missing.
 
 ## 7. Configure
 
@@ -126,39 +131,52 @@ sudo -u activity nano backend/.env
 
 Set at least:
 - `ALLOWED_ORIGINS=https://assistant.yourcompany.com` (your real domain, with `https://`)
-- **CPU-only server:** `WHISPER_MODEL=small`, `WHISPER_DEVICE=cpu`, `WHISPER_COMPUTE_TYPE=int8`, `OLLAMA_MODEL=qwen2.5:3b`, `MAX_VOICE_SESSIONS=10`
+- **CPU-only server:** `WHISPER_MODEL=small.en`, `WHISPER_DEVICE=cpu`, `WHISPER_COMPUTE_TYPE=int8`, `OLLAMA_MODEL=qwen2.5:3b`, `MAX_VOICE_SESSIONS=10`
 
 `STRICT_VALIDATION=false` (no input restrictions) is already set. Every option is explained in `backend/.env.example`.
 
-## 8. Build the frontend
+The voice is set in the same file (the defaults are already in `deploy/env.production.example`):
+- `TTS_ENGINE=kokoro`: the Kokoro voice. If Kokoro is missing, the Piper voice speaks instead. `piper` uses Piper only; `browser` leaves the voice to each user's browser, so the server makes no speech.
+- `KOKORO_VOICE=af_heart`: warm US female (the default). Others: `af_bella`, `af_nicole`, `af_sarah`, `am_michael`, `am_fenrir` (US male), `bf_emma`, `bf_isabella` (UK female), `bm_george`, `bm_lewis` (UK male). All voices are in the one downloaded file.
+- `KOKORO_SPEED=1.0`: from 0.5 to 2; 1.1 is a little faster.
+- `TTS_PRELOAD=true`: loads the voice when the service starts (about 5 s), so the first reply isn't delayed.
 
-Vite 8 needs Node 20.19 or newer, so install Node 22 from NodeSource (Ubuntu's own `nodejs` package is too old):
+## 8. Build the web screen
+
+The web screen is an ASP.NET Core MVC site (`frontend/ActivityAssistant.Web`). It targets .NET 8 and runs on any newer runtime too; install .NET 10, the current long-term support release. Building it needs the SDK:
 
 ```bash
-curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-apt -y install nodejs
-cd /opt/activity-assistant/frontend
-sudo -u activity npm ci
-sudo -u activity npm run build          # output: frontend/dist
+apt -y install dotnet-sdk-10.0
+# If apt does not find it on Ubuntu 24.04: add-apt-repository -y ppa:dotnet/backports && apt update, then repeat.
+cd /opt/activity-assistant
+sudo -u activity dotnet publish frontend/ActivityAssistant.Web -c Release -o frontend/site -p:UseAppHost=false
 ```
 
-## 9. Start the backend as a service
+With the deployment package the site is already built (`frontend/site`), and the runtime alone is enough: `apt -y install aspnetcore-runtime-10.0`.
+
+The site listens on 127.0.0.1:5080. Caddy sends it every address except `/api/...` and `/ws/...`. Its settings are in `frontend/site/appsettings.json` (`Backend:BaseUrl`, the backend's address), and the service file passes the port and the backend address on its command line.
+
+## 9. Start the backend and the web screen as services
 
 ```bash
 cp /opt/activity-assistant/deploy/activity-assistant.service /etc/systemd/system/
+cp /opt/activity-assistant/deploy/activity-assistant-web.service /etc/systemd/system/
 cp /opt/activity-assistant/deploy/ollama-override.conf /etc/systemd/system/ollama.service.d/override.conf
 systemctl daemon-reload
 systemctl restart ollama
-systemctl enable --now activity-assistant
+systemctl enable --now activity-assistant activity-assistant-web
 
 journalctl -u activity-assistant -f          # watch it start; Ctrl+C to stop watching
 curl -s http://127.0.0.1:8000/api/providers/health
+curl -s http://127.0.0.1:5080/frontend/health   # the web screen, and whether it reaches the backend
 ```
+
+If `dotnet` is not in `/usr/bin` (`command -v dotnet`), change the path in `/etc/systemd/system/activity-assistant-web.service` first.
 
 The health check must show `"ready": true`. It also shows:
 - `"device": "cuda"` for Whisper (GPU servers)
 - `"model": "qwen3:8b"` for Ollama
-- `"provider": "piper"` for the voice
+- `"provider": "kokoro"` for the voice (`"tts"`). If it says `"piper"`, Kokoro is missing and its `"detail"` says why (see Troubleshooting).
 
 ## 10. HTTPS and access control (Caddy)
 
@@ -202,7 +220,8 @@ This keeps 14 days of the activity and meeting databases and the uploads in `/va
 
 1. On a laptop, open `https://assistant.yourcompany.com`, then click **Fill by voice** and allow the microphone. The panel should show:
    - "Private: everything runs on this computer"
-   - "Hearing: Whisper large-v3-turbo · Understanding: Ollama qwen3:8b · Voice: Piper"
+   - "Hearing: Whisper large-v3-turbo · Understanding: Ollama qwen3:8b · Voice: Natural voice (Kokoro af_heart)"
+   - The assistant says "Hello." in the Kokoro voice.
 2. Say: "I had a call with Rahul Sharma yesterday at 3 PM about the enterprise software deal." It should ask which Rahul Sharma. Answer "The one from Mumbai", then "That's all", then "Yes, save it".
 3. On a phone, repeat steps 1 and 2, on both Android Chrome and iPhone Safari. **Tap the screen once before the first reply** if no sound plays: iPhones only allow audio after a tap.
 4. Talk while the assistant is speaking. It should stop and listen. Keep talking while it says "Filling the form… (mic paused)": that talk must not start another turn.
@@ -215,7 +234,8 @@ This keeps 14 days of the activity and meeting databases and the uploads in `/va
 cd /opt/activity-assistant
 sudo -u activity git pull
 sudo -u activity backend/.venv/bin/pip install -r backend/requirements.txt
-(cd frontend && sudo -u activity npm ci && sudo -u activity npm run build)
+sudo -u activity dotnet publish frontend/ActivityAssistant.Web -c Release -o frontend/site -p:UseAppHost=false
+systemctl restart activity-assistant-web     # safe at any time: voice and recordings do not pass through it
 curl -s http://127.0.0.1:8000/api/health    # wait until "meetings_recording": 0
 systemctl restart activity-assistant
 ```
@@ -229,6 +249,7 @@ To change models: edit `backend/.env`, run `ollama pull <model>` and/or `python 
 | What | Command |
 |---|---|
 | Backend logs (no audio or transcripts are logged) | `journalctl -u activity-assistant -f` |
+| Web screen logs, and whether it reaches the backend | `journalctl -u activity-assistant-web -f`, `curl -s 127.0.0.1:5080/frontend/health` |
 | Model and GPU status | `curl -s 127.0.0.1:8000/api/providers/health`, `nvidia-smi`, `ollama ps` |
 | Is the site up? | Point an uptime monitor (e.g. UptimeRobot, free) at `https://assistant.yourcompany.com/api/health` |
 | Disk space | `df -h`. The models use about 8 GB; uploads grow over time; meeting audio uses about 115 MB per recorded hour (`MEETING_KEEP_AUDIO=false` keeps text only). |
@@ -238,12 +259,15 @@ To change models: edit `backend/.env`, run `ollama pull <model>` and/or `python 
 - **One GPU server** (GEX44, `qwen3:8b`): about 300 activities an hour at a comfortable load, or about 2,400 in an 8-hour day. This is an estimate; measure on your server with `python scripts/eval_llm.py qwen3:8b`.
 - **Users wait longer at peak:** sentences queue in Ollama. Raise `OLLAMA_NUM_PARALLEL` (GPU) or `MAX_VOICE_SESSIONS` (backend) if the GPU still has spare capacity in `nvidia-smi`.
 - **Meetings load the server for their whole length,** because Whisper transcribes continuously while they run. Each running meeting uses roughly what 5–10 people filling forms do (estimate). `MAX_MEETING_SESSIONS` (10) caps how many record at once. Most of the summary is written while the meeting runs, so after a one-hour meeting the summary needs about 1½ minutes with `qwen2.5:1.5b` and about 3 minutes with `qwen2.5:3b` on a 4-core laptop CPU (measured). On a GPU it should take seconds (estimate, not measured). Meetings share the Ollama queue with the form: while a meeting's summary is being written, form requests wait their turn.
+- **The voice is made on the CPU, one sentence at a time for all users together.** Replies are spoken sentence by sentence, and the next sentence is made while one plays, so a single user hears the first words within about a second. On a 4-core laptop CPU, Kokoro needs about 0.6 s per second of speech (measured), so it makes speech faster than it is played. A server CPU with more and faster cores should keep up with several people hearing replies at the same moment (estimate, not measured). If many users wait for their reply at once, voices start later. The fixes are a CPU with more cores, or `TTS_ENGINE=piper`.
 - **To grow:** add a second identical server behind a load balancer with sticky sessions. Each voice session stays on one server. Move the SQLite database to PostgreSQL first so both servers share the data.
 
 ## 16. Troubleshooting
 
 | Symptom | Fix |
 |---|---|
+| The address shows a Caddy "502" page, while `/api/health` answers | The web screen is not running: `systemctl status activity-assistant-web`, `journalctl -u activity-assistant-web -n 50`. Check `dotnet --list-runtimes` shows Microsoft.AspNetCore.App 8 or newer. |
+| The form opens with "The assistant's server did not answer" | The web screen cannot reach the backend: `curl -s 127.0.0.1:5080/frontend/health` shows the reason. The form still works by hand. |
 | Phone says the microphone is blocked, or there is no mic prompt | The site must be on `https://`. Check the certificate, then allow the microphone in the browser's site settings. |
 | Voice panel: "Connection to the backend was lost" | `systemctl status activity-assistant`. Check that `ALLOWED_ORIGINS` equals the exact site address, including `https://`. |
 | Health shows Whisper on `cpu` on a GPU server | `/etc/activity-assistant/cuda.env` is missing or wrong (step 5), or `nvidia-smi` fails (step 3). |
@@ -255,7 +279,9 @@ To change models: edit `backend/.env`, run `ollama pull <model>` and/or `python 
 | Meeting recording stops when the phone screen locks or another app is opened | Phones stop the microphone of a browser in the background. Keep the meeting tab in front; the page keeps the screen on while recording. For long meetings, use a laptop. |
 | Meeting stuck on "Writing summary" for a long time | On a CPU-only server, a long meeting can take a few minutes, more if several meetings end together. On a GPU server, check `ollama ps`. |
 | Meeting summary failed | `systemctl status ollama`. Then open the meeting and press **Summarise**; the transcript is saved. |
-| Panel says "Voice: Browser (on-device)" | The Piper voice is missing: repeat step 6, then restart. |
+| Panel says "Voice: Browser (on-device)" | No server voice is available (or `TTS_ENGINE=browser`): repeat step 6, then restart. |
+| Panel says "Natural voice (Piper …)" instead of Kokoro | `curl -s 127.0.0.1:8000/api/providers/health`: `tts.detail` says why. "not downloaded": repeat step 6. "not installed": `sudo -u activity backend/.venv/bin/pip install -r backend/requirements.txt`. Then restart. |
+| The voice starts late or stutters when many people use it | See Capacity: the server makes speech for one reply at a time. Use a CPU with more cores, or set `TTS_ENGINE=piper` (faster, flatter voice). |
 
 ## 17. What is not covered yet
 

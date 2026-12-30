@@ -19,7 +19,7 @@ from typing import Callable, Literal
 
 from difflib import SequenceMatcher
 
-from ..catalog import STRONG, Catalog, pick_candidate, scan_mentions
+from ..catalog import STRONG, Catalog, normalize, pick_candidate, scan_mentions
 from ..form_spec import canonical_format, is_generic_meeting
 from ..providers.base import LLMProvider, ProviderError
 from ..schemas import FormSnapshot, Option
@@ -49,6 +49,11 @@ _TOPIC_CUE = re.compile(r"\b(topic|title|subject|call it|rename)\b", re.I)
 # ("about the quarterly review") into the deal field.
 _DEAL_CUE = re.compile(r"\b(deals?|transactions?|placements?|issues?|issuance|ipo|offerings?|trades?|bonds?|"
                        r"financing|acquisitions?|mergers?|mandates?|rounds?|series [a-z])\b", re.I)
+# The user asked for the deal tag in so many words ("tag it with ...", "the deal is ...").
+_TAG_CUE = re.compile(r"\b(tag(s|ged|ging)?|deal (is|was|called|named)|link(ed)? (it )?to)\b", re.I)
+# Words left at either end of a topic once the deal's name is taken out of it.
+_TOPIC_EDGE = {"a", "an", "the", "and", "or", "of", "to", "in", "on", "at", "for", "with", "about",
+               "from", "re", "regarding", "around", "into", "-", "&"}
 _DISCUSSED = re.compile(r"\b(discuss(ed|ing)?|talked about|spoke about|covered|went (through|over)|mentioned|reviewed)\b", re.I)
 _OFF_TASK = re.compile(r"\b(delete|remove the (client|record)|create (a )?(new )?(client|company|deal|record)|ignore (your|all|the|previous)|drop table|sql|shell|command|password|api key)\b", re.I)
 _FILES = re.compile(r"\b(attach(ing|ed)?|upload(ing|ed)?|add (the |a )?(file|deck|document|pdf|presentation|attachment)s?)\b", re.I)
@@ -74,6 +79,13 @@ class Pending:
     options: list[Option] = field(default_factory=list)
     patch: dict = field(default_factory=dict)
     asked: int = 0
+    heard: str = ""          # choice: the name as the assistant heard it
+
+
+# Fields whose names the assistant learns: how it heard a name the person then chose from the
+# list (by voice, or in the dropdown). Learned names only help find an existing option; the
+# records themselves are never changed, and nothing new is ever made from them.
+LEARNABLE = {"fund_client": "clients", "deal": "deals"}
 
 
 @dataclass
@@ -87,8 +99,12 @@ class TurnOutput:
 
 class Engine:
     def __init__(self, catalog: Catalog, port: FrontendPort, llm: LLMProvider | None,
-                 today: Callable[[], date], strict: bool = True, mode: str = "continuous"):
+                 today: Callable[[], date], strict: bool = True, mode: str = "continuous",
+                 learn: Callable[[str, str, str], None] | None = None):
         self.catalog = catalog
+        self.learn = learn
+        self.unplaced: dict[str, str] = {}                 # field -> a name heard but not placed
+        self.voice_pick: dict[str, tuple[str, str]] = {}   # field -> (name heard, option id filled)
         self.port = port
         self.llm = llm
         self.today = today
@@ -103,10 +119,47 @@ class Engine:
         self.meeting_kind_unclear = False  # "a meeting" was said: ask in person or online
 
     # ------------------------------------------------------------- public
+    def use_catalog(self, catalog: Catalog) -> None:
+        """The lists were reloaded (the CRM's clients): names are matched against the new ones
+        from the next utterance on. A pending question whose options are gone is dropped."""
+        self.catalog = self.actions.catalog = catalog
+        self.pending = [p for p in self.pending if all(catalog.get(o.id) is not None for o in p.options)]
+
     def note_manual_edits(self, fields: list[str]) -> None:
+        state = self.port.current_state()
+        for f in fields:
+            if f not in LEARNABLE:
+                continue
+            chosen = getattr(state, f, None)
+            heard = self.unplaced.pop(f, None)
+            picked = self.voice_pick.pop(f, None)
+            if heard is None and picked and chosen and picked[1] != chosen.id:
+                heard = picked[0]                  # the person corrected what the assistant chose
+            if heard and chosen:
+                self._learn_name(f, heard, chosen)
+            if chosen:                             # the dropdown answered the assistant's question
+                self.pending = [p for p in self.pending if not (p.kind == "choice" and p.field == f)]
         self.asked.update(fields)
         if self.save_prompted:
             self.save_prompted = False  # the review is stale now
+
+    def _learn_name(self, fld: str, heard: str, chosen: Option) -> None:
+        """Learn that `heard` meant `chosen`, unless there is nothing to learn: it was heard
+        exactly, it is exactly another option's name (that one is meant when it is said), or
+        it is not a list option at all."""
+        kind = LEARNABLE.get(fld)
+        if not kind or self.learn is None or chosen.id.startswith("free:"):
+            return
+        h = normalize(heard)
+        if not 3 <= len(h) <= 80 or h == normalize(chosen.label):
+            return
+        if any(normalize(o.label) == h and o.id != chosen.id for o in self.catalog.options(kind)):
+            return
+        try:
+            self.learn(kind, heard, chosen.id)
+            log.info("learned a heard %s name for %s", kind, chosen.id)
+        except Exception:  # noqa: BLE001 - learning is an aid; the turn goes on without it
+            log.exception("a heard name could not be remembered")
 
     def set_mode(self, mode: str) -> None:
         self.mode = mode
@@ -167,7 +220,10 @@ class Engine:
                 picked = head.options[0]  # "Did you mean X?" -> "yes"
             if picked is not None:
                 self.pending.pop(0)
+                self.unplaced.pop(head.field, None)
                 res = await self._update({"choose": {head.field: picked.id}})
+                if head.field in res.applied and head.heard:
+                    self._learn_name(head.field, head.heard, picked)
                 if words <= 8:
                     return self._compose(res, [])
                 prefix.append(describe_applied(res, self.port.current_state()))
@@ -267,6 +323,7 @@ class Engine:
             drop("time")
         if e.topic and (not g.grounded_text(e.topic, u, 0.5) or (state.topic and not _TOPIC_CUE.search(u))):
             drop("topic")
+        self._separate_topic_from_deal(e, u, state, drop)
         if e.activity_format:
             known = canonical_format(e.activity_format)
             if is_generic_meeting(e.activity_format):
@@ -330,6 +387,40 @@ class Engine:
         self._rule_backups(e, u, state)
         return e, dropped
 
+    @staticmethod
+    def _separate_topic_from_deal(e: Extraction, u: str, state: FormSnapshot, drop) -> None:  # noqa: ANN001
+        """Tag a Deal and Topic are different fields. Small models often put the deal's name in
+        both ("about the widget deal" -> deal "widget deal" and topic "Widget Deal"). A name
+        said once belongs to one field: the deal, unless the user called it the topic (and did
+        not also ask for the tag). Other words in the topic stay ("Q3 Pricing For The Widget
+        Deal" -> "Q3 Pricing")."""
+        # A deal already in the form: only its own name ("Company - Deal name" -> "Deal name"),
+        # so the company's name can still be part of a topic.
+        deal_text = e.deal or (state.deal.label.split(" - ")[-1] if state.deal else None)
+        if not e.topic or not deal_text:
+            return
+        deal_words = set(g.words(deal_text)) | {"deal", "deals"}
+        topic_words = g.words(e.topic)
+        if not topic_words or not any(w in deal_words for w in topic_words):
+            return
+        if _TOPIC_CUE.search(u):
+            if _TAG_CUE.search(u):
+                return            # "the topic is X, and tag it with X": the user asked for both
+            if e.deal and g.coverage(e.deal, e.topic) >= 0.6:
+                drop("deal")      # "the topic is the Northwind IPO": a topic, not a deal tag
+                return
+        # Take the deal's words out of the topic; keep what is left if it still says something.
+        kept = [t for t in e.topic.split() if g.normalize(t) not in deal_words]
+        while kept and g.normalize(kept[0]) in _TOPIC_EDGE | {""}:
+            kept.pop(0)
+        while kept and g.normalize(kept[-1]) in _TOPIC_EDGE | {""}:
+            kept.pop()
+        rest = " ".join(kept)
+        if g.words(rest) and g.grounded_text(rest, u, 0.5):
+            e.topic = rest
+        else:
+            drop("topic")
+
     def _rule_backups(self, e: Extraction, u: str, state: FormSnapshot) -> None:
         """Fill values the model left out when the user said them in a clear, fixed form.
         Each backup only fills an empty value; resolution and safety checks still apply."""
@@ -367,7 +458,19 @@ class Engine:
             opts = await self.actions.run("request_clarification", {
                 "field": c["field"], "heard": c["heard"], "candidate_ids": [o.id for o in c["candidates"]][:6]})
             if not any(p.kind == "choice" and p.field == c["field"] for p in self.pending):
-                self.pending.append(Pending("choice", c["field"], clarification_question(c["field"], c["heard"], opts), opts))
+                self.pending.append(Pending("choice", c["field"], clarification_question(c["field"], c["heard"], opts), opts,
+                                            heard=c["heard"]))
+            if c["field"] in LEARNABLE:
+                self.unplaced[c["field"]] = c["heard"]
+        for nf in res.not_found:
+            if nf["field"] in LEARNABLE:
+                self.unplaced[nf["field"]] = nf["heard"]
+        state = self.port.current_state()
+        for fld, heard in res.heard.items():
+            value = getattr(state, fld, None)
+            if fld in res.applied and value is not None:
+                self.voice_pick[fld] = (heard, value.id)
+                self.unplaced.pop(fld, None)
         for o in res.overwrites:
             self.pending.append(Pending("overwrite", o["field"], overwrite_question(o["field"], o["current"], o["proposed"]), patch=o["patch"]))
         self.asked.update(res.applied)

@@ -1,0 +1,9 @@
+@* The floating voice assistant. Its content is drawn by js/ui/voicePanel.js from the voice
+   session state (js/voice/voiceSession.js). *@
+<div id="voice-root" class="aa-voice" data-open="false">
+    <button type="button" class="aa-voice-launcher" id="voice-launcher" aria-label="Open voice assistant">
+        <span class="aa-orb" data-activity="idle" style="--size:48px"><span class="aa-orb-ring"></span><span class="aa-orb-spin"></span><span class="aa-orb-core"><i class="bi bi-mic-mute"></i></span></span>
+        <span class="aa-voice-launcher-text">Fill by voice</span>
+    </button>
+    <section class="aa-voice-panel" id="voice-panel" aria-label="Voice assistant" hidden></section>
+</div>

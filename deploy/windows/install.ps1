@@ -1,7 +1,7 @@
 <#
 .SYNOPSIS
   Installs, or updates, the Activity Voice Assistant server on Windows: Whisper + Ollama + Piper
-  behind https, serving the web screen and the API at https://<Domain>.
+  (the Python backend) and the web screen (ASP.NET Core) behind https, at https://<Domain>.
 
 .DESCRIPTION
   Run it from the extracted package, in PowerShell started as Administrator:
@@ -15,8 +15,11 @@
     4. downloads the Whisper and Piper models (one time)
     5. runs Ollama as a Windows service and pulls the language model
     6. runs the backend as the Windows service "ActivityAssistant" on 127.0.0.1 (via NSSM)
-    7. runs Caddy as the Windows service "Caddy": https on ports 443/80, certificate included
-    8. checks that it answers
+    7. runs the web screen as the Windows service "ActivityAssistantWeb" on 127.0.0.1:5080
+    8. runs Caddy as the Windows service "Caddy": https on ports 443/80, certificate included
+    9. checks that it answers
+
+  Needs Python 3.12, the ASP.NET Core Runtime 8 or newer (10 recommended), NSSM and Caddy.
 
   Running it again from a newer package updates the install. It refuses to restart while a
   meeting is being recorded (a restart ends it), unless -Force is given.
@@ -46,6 +49,8 @@ param(
     [string]$WhisperModel = "",
     [string]$OllamaModel = "",
     [int]$Port = 8000,
+    [int]$WebPort = 5080,
+    [string]$DotnetExe = "",
     [string]$PythonExe = "",
     [string]$NssmExe = "",
     [string]$OllamaExe = "",
@@ -59,6 +64,7 @@ param(
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
 $ServiceName = "ActivityAssistant"
+$WebServiceName = "ActivityAssistantWeb"
 
 function Write-Step([string]$text) { Write-Host ""; Write-Host "==> $text" -ForegroundColor Cyan }
 function Write-Note([string]$text) { Write-Host "    $text" }
@@ -163,7 +169,7 @@ $FirstInstall = -not (Test-Path $EnvFile)
 
 # Options of the first install are remembered, so an update keeps the same paths and address.
 $OptionsFile = Join-Path $InstallDir "install-options.json"
-$Remembered = @("Domain", "CertFile", "KeyFile", "DataDir", "Hardware", "Port", "OllamaModelsDir")
+$Remembered = @("Domain", "CertFile", "KeyFile", "DataDir", "Hardware", "Port", "WebPort", "OllamaModelsDir")
 if (Test-Path $OptionsFile) {
     $saved = Get-Content $OptionsFile -Raw | ConvertFrom-Json
     foreach ($name in $Remembered) {
@@ -214,7 +220,7 @@ if ($Hardware -eq "auto") {
     }
 }
 Write-Note "Using: $Hardware"
-if (-not $WhisperModel) { $WhisperModel = $(if ($Hardware -eq "gpu") { "large-v3-turbo" } else { "small" }) }
+if (-not $WhisperModel) { $WhisperModel = $(if ($Hardware -eq "gpu") { "large-v3-turbo" } else { "small.en" }) }
 if (-not $OllamaModel) { $OllamaModel = $(if ($Hardware -eq "gpu") { "qwen3:8b" } else { "qwen2.5:3b" }) }
 
 # ---- 2. Python and tools -------------------------------------------------------------------------
@@ -240,6 +246,20 @@ if (-not $NoService) {
 }
 if ($CaddyExe) { Write-Note "Caddy  $CaddyExe" }
 
+# The web screen runs on the ASP.NET Core runtime, version 8 or newer.
+$DotnetExe = Find-Exe $DotnetExe "dotnet" @("$env:ProgramFiles\dotnet\dotnet.exe")
+$aspnet = $null
+if ($DotnetExe) {
+    # (one line per runtime: "Microsoft.AspNetCore.App 10.0.16 [C:\Program Files\dotnet\shared\...]")
+    $runtimes = "$(Get-NativeOutput $DotnetExe @('--list-runtimes'))"
+    $aspnet = [regex]::Matches($runtimes, "Microsoft\.AspNetCore\.App ((\d+)\.[\d.]+)") |
+        Where-Object { [int]$_.Groups[2].Value -ge 8 } | ForEach-Object { "ASP.NET Core $($_.Groups[1].Value)" } | Select-Object -Last 1
+}
+if (-not $aspnet) {
+    throw "The ASP.NET Core Runtime (8 or newer) is needed for the web screen. Install the 'ASP.NET Core Runtime 10.0 - Windows Hosting Bundle' from https://dotnet.microsoft.com/download/dotnet/10.0, then run this again (or pass -DotnetExe)."
+}
+Write-Note "dotnet $DotnetExe ($("$aspnet".Trim()))"
+
 # ---- 3. Stop a running install (update) ----------------------------------------------------------
 if ((-not $NoService) -and (Test-Service $ServiceName) -and (Get-Service $ServiceName).Status -eq "Running") {
     Write-Step "Stopping the running service for the update"
@@ -252,6 +272,10 @@ if ((-not $NoService) -and (Test-Service $ServiceName) -and (Get-Service $Servic
 elseif ($NoService -and (Get-Health $Port)) {
     Write-Warn "Something already answers on port $Port. Stop it before updating, or files may be locked."
 }
+if ((-not $NoService) -and (Test-Service $WebServiceName) -and (Get-Service $WebServiceName).Status -eq "Running") {
+    # Its files are in use while it runs. Stopping it does not affect voice sessions or recordings.
+    Invoke-Native $NssmExe @("stop", $WebServiceName)
+}
 
 # ---- 4. Copy the files -----------------------------------------------------------------------------
 Write-Step "Copying the application to $InstallDir"
@@ -259,7 +283,7 @@ New-Item -ItemType Directory -Force -Path $InstallDir, $DataDir, $LogDir | Out-N
 if ($PackageDir -ne $InstallDir) {
     # Kept in the target: your settings (.env), the Python environment, models and data.
     Invoke-Robocopy (Join-Path $PackageDir "backend") $Backend @("/XD", ".venv", "models", "data", "__pycache__", ".pytest_cache", "/XF", ".env", "*.pyc")
-    foreach ($dir in @("frontend\dist", "deploy", "docs")) {
+    foreach ($dir in @("frontend\site", "deploy", "docs")) {
         $from = Join-Path $PackageDir $dir
         if (Test-Path $from) { Invoke-Robocopy $from (Join-Path $InstallDir $dir) @() }
     }
@@ -268,7 +292,9 @@ if ($PackageDir -ne $InstallDir) {
 else {
     Write-Note "Running from the install folder itself: nothing to copy."
 }
-foreach ($need in @("backend\app\main.py", "frontend\dist\index.html", "deploy\Caddyfile")) {
+$OldWebScreen = Join-Path $InstallDir "frontend\dist"
+if (Test-Path $OldWebScreen) { Remove-Item -LiteralPath $OldWebScreen -Recurse -Force }   # the previous web screen (replaced by frontend\site)
+foreach ($need in @("backend\app\main.py", "frontend\site\ActivityAssistant.Web.dll", "deploy\Caddyfile")) {
     if (-not (Test-Path (Join-Path $InstallDir $need))) { throw "Missing $($need) - is this a complete package?" }
 }
 
@@ -379,11 +405,15 @@ Write-Step "https for $Domain (Caddy)"
 $CaddyDir = Join-Path $DataDir "caddy"
 $CaddyFile = Join-Path $CaddyDir "Caddyfile"
 New-Item -ItemType Directory -Force -Path $CaddyDir | Out-Null
-if (-not (Test-Path $CaddyFile) -or $PSBoundParameters.ContainsKey("Domain") -or $PSBoundParameters.ContainsKey("CertFile")) {
-    # Same configuration as the Linux server (deploy\Caddyfile), with this server's paths.
-    $web = (Join-Path $InstallDir "frontend\dist").Replace("\", "/")
+$OldCaddyConf = (Test-Path $CaddyFile) -and ([IO.File]::ReadAllText($CaddyFile) -match "frontend/dist")
+if (-not (Test-Path $CaddyFile) -or $OldCaddyConf -or $PSBoundParameters.ContainsKey("Domain") -or $PSBoundParameters.ContainsKey("CertFile")) {
+    # Same configuration as the Linux server (deploy\Caddyfile), with this server's ports.
+    if ($OldCaddyConf) {
+        Write-Note "The web screen is now its own service: the Caddyfile is rewritten for it."
+        Write-Note "Changes you made to it (for example basic_auth) are in Caddyfile.previous: copy them back, then run this again."
+    }
     $conf = [IO.File]::ReadAllText((Join-Path $InstallDir "deploy\Caddyfile"))
-    $conf = $conf.Replace("assistant.example.com {", "$Domain {").Replace("/opt/activity-assistant/frontend/dist", "`"$web`"").Replace("127.0.0.1:8000", "127.0.0.1:$Port")
+    $conf = $conf.Replace("assistant.example.com {", "$Domain {").Replace("127.0.0.1:8000", "127.0.0.1:$Port").Replace("127.0.0.1:5080", "127.0.0.1:$WebPort")
     if ($CertFile) {
         $conf = $conf.Replace("$Domain {", "$Domain {`r`n`ttls `"$($CertFile.Replace('\', '/'))`" `"$($KeyFile.Replace('\', '/'))`"")
     }
@@ -402,11 +432,16 @@ if ($CaddyExe) {
 
 # ---- 10. The services ----------------------------------------------------------------------------------
 $uvicornArgs = "-m uvicorn app.main:app --host 127.0.0.1 --port $Port --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1"
+$Site = Join-Path $InstallDir "frontend\site"
+$webArgs = "`"$(Join-Path $Site 'ActivityAssistant.Web.dll')`" --urls http://127.0.0.1:$WebPort --Backend:BaseUrl http://127.0.0.1:$Port"
 if ($NoService) {
     Write-Step "Done (files only, no services). Start the backend by hand with:"
     Write-Note "cd `"$Backend`""
     Write-Note "`$env:HF_HOME=`"$HfHome`"; `$env:HF_HUB_OFFLINE=`"1`""
     Write-Note ".venv\Scripts\python.exe $uvicornArgs"
+    Write-Note "and the web screen, in a second window:"
+    Write-Note "cd `"$Site`""
+    Write-Note "& `"$DotnetExe`" $webArgs"
     exit 0
 }
 
@@ -431,6 +466,23 @@ Set-NssmService $ServiceName $VenvPython ([ordered]@{
 if ($OllamaService) { Invoke-Native $NssmExe @("set", $ServiceName, "DependOnService", "Ollama") }
 Invoke-Native $NssmExe @("start", $ServiceName)
 Write-Note "ActivityAssistant started (127.0.0.1:$Port, not reachable from other machines)."
+
+Set-NssmService $WebServiceName $DotnetExe ([ordered]@{
+        "AppParameters"   = $webArgs
+        "AppDirectory"    = $Site
+        "DisplayName"     = "Activity Assistant web screen"
+        "Description"     = "The Activity Assistant's pages (ASP.NET Core). Restarting it does not affect voice sessions or meeting recordings."
+        "Start"           = "SERVICE_AUTO_START"
+        "AppStdout"       = (Join-Path $LogDir "web.log")
+        "AppStderr"       = (Join-Path $LogDir "web.log")
+        "AppRotateFiles"  = "1"
+        "AppRotateOnline" = "1"
+        "AppRotateBytes"  = "10485760"
+        "AppExit"         = "Default Restart"
+        "AppRestartDelay" = "5000"
+    }) @("ASPNETCORE_ENVIRONMENT=Production", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_NOLOGO=1", "DOTNET_gcServer=0")
+Invoke-Native $NssmExe @("start", $WebServiceName)
+Write-Note "ActivityAssistantWeb started (127.0.0.1:$WebPort, not reachable from other machines)."
 
 $caddyRunning = (Test-Service "Caddy") -and (Get-Service "Caddy").Status -eq "Running"
 Set-NssmService "Caddy" $CaddyExe ([ordered]@{
@@ -460,6 +512,10 @@ if (-not (Wait-Url "http://127.0.0.1:$Port/api/health" 300)) {
     throw "The backend did not answer within 5 minutes. See $LogDir\service.log"
 }
 $providers = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/providers/health" -TimeoutSec 30
+if (-not (Wait-Url "http://127.0.0.1:$WebPort/frontend/health" 60)) {
+    throw "The web screen did not answer within a minute. See $LogDir\web.log"
+}
+Write-Note "The web screen answers and reaches the backend."
 Write-Host ""
 Write-Host "Installed and running: https://$Domain" -ForegroundColor Green
 Write-Note ("Providers: " + ($providers | ConvertTo-Json -Depth 6 -Compress))

@@ -1,0 +1,11 @@
+Libraries in this folder (all MIT licence, unchanged copies):
+
+  bootstrap/        Bootstrap 5.3.8        https://getbootstrap.com          (c) The Bootstrap Authors
+  bootstrap-icons/  Bootstrap Icons 1.11.1 https://icons.getbootstrap.com    (c) The Bootstrap Authors
+  jquery/           jQuery 4.0.0           https://jquery.com                (c) OpenJS Foundation and contributors
+  select2/          Select2 4.1.0-rc.0     https://select2.org               (c) Kevin Brown, Igor Vaynberg and contributors
+  sweetalert2/      SweetAlert2 11.22.2    https://sweetalert2.github.io     (c) Tristan Edwards and Limon Monte
+
+The MIT licence: permission is granted, free of charge, to use, copy, modify, merge, publish,
+distribute, sublicense and/or sell copies, provided the copyright notice and this permission
+notice are included. The software is provided "as is", without warranty of any kind.

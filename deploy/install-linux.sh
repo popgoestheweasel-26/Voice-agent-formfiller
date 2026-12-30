@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Installs, or updates, the Activity Voice Assistant server on Ubuntu 24.04 from the extracted
-# package: Whisper + Ollama + Piper behind https (Caddy), serving the web screen and the API at
-# https://<domain>. It automates docs/DEPLOYMENT.md steps 2 and 4-11.
+# package: Whisper + Ollama + Piper (the Python backend) and the web screen (ASP.NET Core) behind
+# https (Caddy), at https://<domain>. It automates docs/DEPLOYMENT.md steps 2 and 4-11.
 #
 #   sudo bash deploy/install-linux.sh --domain assistant.yourcompany.com
 #
@@ -12,7 +12,7 @@
 #   --extra-origins LIST     other web sites whose pages call the API from the browser,
 #                            comma-separated (https://crm.yourcompany.com)
 #   --gpu | --cpu            default: GPU if nvidia-smi works
-#   --whisper-model NAME     default: large-v3-turbo (GPU) / small (CPU)
+#   --whisper-model NAME     default: large-v3-turbo (GPU) / small.en (CPU)
 #   --ollama-model NAME      default: qwen3:8b (GPU) / qwen2.5:3b (CPU)
 #   --skip-models            do not download the speech models
 #   --force                  restart even if meetings are being recorded (that ends them)
@@ -27,8 +27,10 @@ APP=/opt/activity-assistant
 DATA=/var/lib/activity-assistant
 ETC=/etc/activity-assistant
 SVC=activity-assistant
+WEB_SVC=activity-assistant-web
 USER_NAME=activity
 PORT=8000
+WEB_PORT=5080
 
 DOMAIN="" CERT="" KEY="" EXTRA="" HW="" WHISPER="" OLLAMA_MODEL=""
 SKIP_MODELS=0 FORCE=0 YES=0 SET_ORIGINS=0
@@ -71,6 +73,7 @@ done
 [ "$(id -u)" = 0 ] || die "run with sudo"
 PKG=$(cd "$(dirname "$0")/.." && pwd)
 [ -f "$PKG/backend/app/main.py" ] || die "run from the extracted package (backend/app/main.py not found in $PKG)"
+[ -f "$PKG/frontend/site/ActivityAssistant.Web.dll" ] || die "the web screen is missing from the package (frontend/site/ActivityAssistant.Web.dll)"
 
 # Options of the first install are remembered, so an update keeps the same address and hardware.
 SAVED="$ETC/install.conf"
@@ -107,13 +110,33 @@ if [ "$HW" = gpu ] && ! nvidia-smi -L >/dev/null 2>&1; then
   die "--gpu given but nvidia-smi fails: install the NVIDIA driver first (docs/DEPLOYMENT.md step 3)"
 fi
 note "Using: $HW"
-if [ -z "$WHISPER" ]; then if [ "$HW" = gpu ]; then WHISPER=large-v3-turbo; else WHISPER=small; fi; fi
+if [ -z "$WHISPER" ]; then if [ "$HW" = gpu ]; then WHISPER=large-v3-turbo; else WHISPER=small.en; fi; fi
 if [ -z "$OLLAMA_MODEL" ]; then if [ "$HW" = gpu ]; then OLLAMA_MODEL=qwen3:8b; else OLLAMA_MODEL=qwen2.5:3b; fi; fi
 
 step "System packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
 apt-get install -y -q git curl sqlite3 ufw rsync python3-venv python3-pip build-essential
+
+step "ASP.NET Core runtime (for the web screen)"
+has_aspnet() {  # a runtime of version 8 or newer: the web screen runs on any of them
+  command -v dotnet >/dev/null && dotnet --list-runtimes 2>/dev/null | grep -qE '^Microsoft\.AspNetCore\.App (8|9|[1-9][0-9])\.'
+}
+if ! has_aspnet; then
+  # .NET 10 (long-term support). Ubuntu ships it in its own archive on newer releases; on
+  # 24.04 it may come from Ubuntu's .NET backports archive.
+  if ! apt-get install -y -q aspnetcore-runtime-10.0; then
+    ask "aspnetcore-runtime-10.0 is not in this system's archives. Add Ubuntu's .NET backports archive (ppa:dotnet/backports)?" \
+      || die "install the ASP.NET Core runtime 8 or newer, then run this again (docs/DEPLOYMENT.md)"
+    apt-get install -y -q software-properties-common
+    add-apt-repository -y ppa:dotnet/backports
+    apt-get update -q
+    apt-get install -y -q aspnetcore-runtime-10.0
+  fi
+fi
+has_aspnet || die "no ASP.NET Core runtime 8 or newer found after installing; see docs/DEPLOYMENT.md"
+DOTNET=$(command -v dotnet)
+note "$(dotnet --list-runtimes | grep -E '^Microsoft\.AspNetCore\.App' | tail -n 1)"
 
 step "Service account and folders"
 id "$USER_NAME" >/dev/null 2>&1 || useradd --system --create-home --home-dir "$DATA" --shell /usr/sbin/nologin "$USER_NAME"
@@ -128,6 +151,7 @@ if systemctl is-active --quiet "$SVC"; then
   fi
   systemctl stop "$SVC"
 fi
+systemctl is-active --quiet "$WEB_SVC" && systemctl stop "$WEB_SVC"
 
 step "Copying the application to $APP"
 if [ "$PKG" != "$APP" ]; then
@@ -197,6 +221,13 @@ systemctl daemon-reload
 systemctl enable "$SVC" >/dev/null
 systemctl start "$SVC"
 
+step "Web screen service (127.0.0.1:$WEB_PORT, not reachable from other machines)"
+sed -e "s|/usr/bin/dotnet|$DOTNET|" -e "s|127.0.0.1:5080|127.0.0.1:$WEB_PORT|" -e "s|127.0.0.1:8000|127.0.0.1:$PORT|" \
+  "$APP/deploy/activity-assistant-web.service" > "/etc/systemd/system/$WEB_SVC.service"
+systemctl daemon-reload
+systemctl enable "$WEB_SVC" >/dev/null
+systemctl start "$WEB_SVC"
+
 step "https for $DOMAIN (Caddy)"
 if ! command -v caddy >/dev/null; then
   ask "Install Caddy (web server with automatic https)?" || die "Caddy is needed for https"
@@ -206,8 +237,13 @@ if ! command -v caddy >/dev/null; then
   apt-get update -q && apt-get install -y -q caddy
 fi
 CF=/etc/caddy/Caddyfile
-if [ "$FIRST" = 1 ] || [ "$SET_ORIGINS" = 1 ] || [ -n "$CERT" ] || [ ! -f "$CF" ] || grep -qE "assistant\.example\.com|^:80" "$CF"; then
+OLD_SCREEN=0; [ -f "$CF" ] && grep -q "frontend/dist" "$CF" && OLD_SCREEN=1
+if [ "$FIRST" = 1 ] || [ "$SET_ORIGINS" = 1 ] || [ -n "$CERT" ] || [ ! -f "$CF" ] || [ "$OLD_SCREEN" = 1 ] || grep -qE "assistant\.example\.com|^:80" "$CF"; then
   [ -f "$CF" ] && cp "$CF" "$CF.previous"
+  if [ "$OLD_SCREEN" = 1 ]; then
+    note "The web screen is now its own service: $CF is rewritten for it."
+    note "Changes you made to it (for example basic_auth) are in $CF.previous: copy them back, then: systemctl reload caddy"
+  fi
   sed "s/assistant.example.com/$DOMAIN/" "$APP/deploy/Caddyfile" > "$CF"
   if [ -n "$CERT" ]; then
     mkdir -p /etc/caddy/certs
@@ -238,6 +274,9 @@ printf 'DOMAIN=%s\nCERT=%s\nKEY=%s\nHW=%s\n' "$DOMAIN" "$CERT" "$KEY" "$HW" > "$
 step "Waiting for the backend (loading the models takes up to a few minutes)"
 for _ in $(seq 1 150); do curl -fsS -m 2 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 && break; sleep 2; done
 curl -fsS -m 5 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1 || die "the backend did not start: journalctl -u $SVC -n 50"
+for _ in $(seq 1 30); do curl -fsS -m 2 "http://127.0.0.1:$WEB_PORT/frontend/health" >/dev/null 2>&1 && break; sleep 1; done
+curl -fsS -m 5 "http://127.0.0.1:$WEB_PORT/frontend/health" >/dev/null 2>&1 || die "the web screen did not start: journalctl -u $WEB_SVC -n 50"
+note "Web screen answers and reaches the backend."
 echo
 curl -fsS -m 30 "http://127.0.0.1:$PORT/api/providers/health"; echo
 echo

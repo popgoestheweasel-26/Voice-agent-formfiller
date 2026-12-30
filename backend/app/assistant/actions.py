@@ -21,7 +21,7 @@ from typing import Any, Callable, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from ..catalog import STRONG, Catalog, Resolution, match_selected, resolve_named
+from ..catalog import Catalog, Resolution, match_selected, resolve_named
 from ..datetime_parse import resolve_date, resolve_time
 from ..form_spec import ACTIVITY_FORMATS, FIELD_LABELS, TOPIC_MAX_CHARS, canonical_format, is_generic_meeting
 from ..notes import sanitize_notes
@@ -103,6 +103,7 @@ class UpdateResult:
     applied: list[str] = field(default_factory=list)          # field keys verified in the form
     clarifications: list[dict] = field(default_factory=list)  # {field, heard, candidates: [Option]}
     not_found: list[dict] = field(default_factory=list)       # {field, heard}
+    heard: dict[str, str] = field(default_factory=dict)        # single field -> the name heard for it
     invalid: list[dict] = field(default_factory=list)         # {field, heard, reason}
     overwrites: list[dict] = field(default_factory=list)      # {field, current, proposed, patch}
     assumptions: list[str] = field(default_factory=list)
@@ -130,12 +131,6 @@ def is_save_confirmation(words: str, after_save_prompt: bool) -> bool:
 
 def _match_format(value: str) -> str | None:
     return canonical_format(value)
-
-
-def free_option(label: str) -> dict[str, Any]:
-    label = " ".join(label.split())
-    slug = re.sub(r"[^a-z0-9]+", "-", label.lower()).strip("-") or "item"
-    return {"id": f"free:{slug}", "label": label, "sublabel": "Not in list"}
 
 
 def _display(value: Any) -> str:
@@ -170,19 +165,19 @@ class ActionExecutor:
 
     # ------------------------------------------------------------ resolve
     def _resolve(self, kind: str, heard: str, qualifier: str | None = None) -> Resolution:
-        r = resolve_named(self.catalog, kind, heard, qualifier)
-        if not self.strict and r.status == "ambiguous" and all(c.score < STRONG for c in r.candidates):
-            return Resolution("not_found")
-        return r
+        return resolve_named(self.catalog, kind, heard, qualifier)
 
+    # A name the assistant heard is only ever one of the list's own options (rules 1, 4, 5), in
+    # strict and relaxed mode alike: what was heard is never put in a list field as text, where
+    # it would look like a new client. Near matches are asked about; anything else is left out.
+    # (Typing your own text into a field in relaxed mode is the person's choice and still works.)
     def _single(self, fld: str, heard: str, qualifier: str | None, proposed: dict, res: UpdateResult) -> None:
         r = self._resolve(KIND_OF[fld], heard, qualifier)
         if r.status == "matched" and r.option:
             proposed[fld] = r.option.to_option().model_dump()
+            res.heard[fld] = heard
         elif r.status == "ambiguous":
             res.clarifications.append({"field": fld, "heard": heard, "candidates": [c.option.to_option() for c in r.candidates]})
-        elif not self.strict:
-            proposed[fld] = free_option(heard)
         else:
             res.not_found.append({"field": fld, "heard": heard})
 
@@ -253,11 +248,6 @@ class ActionExecutor:
                     proposed.setdefault(f"{fld}_add", []).append(r.option.to_option().model_dump())
                 elif r.status == "ambiguous":
                     res.clarifications.append({"field": fld, "heard": heard, "candidates": [c.option.to_option() for c in r.candidates]})
-                elif not self.strict:
-                    free = free_option(heard)
-                    if free["id"] not in ids:
-                        ids.add(free["id"])
-                        proposed.setdefault(f"{fld}_add", []).append(free)
                 else:
                     res.not_found.append({"field": fld, "heard": heard})
             for heard in getattr(a, f"{fld}_remove"):

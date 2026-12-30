@@ -11,10 +11,11 @@ $ErrorActionPreference = "Continue"
 if (-not $InstallDir) { $InstallDir = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path }
 $EnvFile = Join-Path $InstallDir "backend\.env"
 $OptionsFile = Join-Path $InstallDir "install-options.json"
-$Port = 8000; $Domain = ""
+$Port = 8000; $WebPort = 5080; $Domain = ""
 if (Test-Path $OptionsFile) {
     $o = Get-Content $OptionsFile -Raw | ConvertFrom-Json
     if ($o.Port) { $Port = [int]$o.Port }
+    if ($o.WebPort) { $WebPort = [int]$o.WebPort }
     if ($o.Domain) { $Domain = $o.Domain }
 }
 $problems = 0
@@ -34,7 +35,7 @@ Write-Host "Activity Voice Assistant - health check ($InstallDir)"
 if (Test-Path (Join-Path $InstallDir "VERSION.txt")) { Write-Info ("Version: " + (Get-Content (Join-Path $InstallDir "VERSION.txt") -TotalCount 1)) }
 
 Write-Host "`nServices"
-foreach ($name in @("ActivityAssistant", "Ollama", "Caddy")) {
+foreach ($name in @("ActivityAssistant", "ActivityAssistantWeb", "Ollama", "Caddy")) {
     $s = Get-Service -Name $name -ErrorAction SilentlyContinue
     if (-not $s) { Write-Info "$name : not installed as a service" }
     elseif ($s.Status -eq "Running") { Write-Ok "$name is running" }
@@ -56,6 +57,18 @@ try {
 }
 catch { Write-Bad "no answer ($($_.Exception.Message)). Log: data\logs\service.log" }
 
+Write-Host "`nWeb screen (http://127.0.0.1:$WebPort)"
+try {
+    $w = Invoke-RestMethod -Uri "http://127.0.0.1:$WebPort/frontend/health" -TimeoutSec 10
+    Write-Ok "answers and reaches the backend ($($w.backend_ms) ms)"
+}
+catch {
+    $code = $null
+    if ($_.Exception.Response) { $code = [int]$_.Exception.Response.StatusCode }
+    if ($code -eq 503) { Write-Bad "answers, but cannot reach the backend on 127.0.0.1:$Port" }
+    else { Write-Bad "no answer ($($_.Exception.Message)). Log: data\logs\web.log" }
+}
+
 try {
     $tags = Invoke-RestMethod -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 5
     $want = Get-EnvValue "OLLAMA_MODEL"
@@ -70,6 +83,9 @@ if ($Domain) {
     try {
         $r = Invoke-RestMethod -Uri "https://$Domain/api/health" -TimeoutSec 10
         if ($r.ok) { Write-Ok "https://$Domain/api/health answers" }
+        $page = Invoke-WebRequest -UseBasicParsing -Uri "https://$Domain/" -TimeoutSec 10
+        if ($page.Content -match 'id="activity-form"') { Write-Ok "https://$Domain/ shows the web screen" }
+        else { Write-Bad "https://$Domain/ does not show the web screen (is the Caddyfile up to date?)" }
     }
     catch {
         $code = $null

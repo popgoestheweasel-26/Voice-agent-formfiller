@@ -160,6 +160,13 @@ app.include_router(crm.router)
 app.include_router(crm_config.router)
 
 
+def learn_heard_name(kind: str, heard: str, option_id: str) -> None:
+    """The voice assistant heard a name the person then chose from the list: remember it, and
+    give the lists the new spelling (open sessions take it from their next sentence)."""
+    app.state.db.learn_name(kind, heard, option_id)
+    crm_config.rebuild_catalog(app.state)
+
+
 def catalog() -> Catalog:
     return app.state.catalog
 
@@ -246,7 +253,8 @@ async def voice(ws: WebSocket) -> None:
     await ws.accept()
     app.state.sessions += 1
     try:
-        await VoiceSession(ws, settings, catalog(), app.state.providers).run()
+        await VoiceSession(ws, settings, catalog(), app.state.providers, catalog_source=catalog,
+                           recent_ids=app.state.db.recent_option_ids, learn=learn_heard_name).run()
     finally:
         app.state.sessions -= 1
     try:

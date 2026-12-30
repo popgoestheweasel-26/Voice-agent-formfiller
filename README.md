@@ -61,15 +61,25 @@ backend/
       store.py           Events, webhook deliveries and idempotency keys (in the activity database)
       webhooks.py        Signed webhook sender, retried with backoff for 24 h
     activities.py        Saving an activity (one code path for the screen and /api/v1)
-  tests/                 234 pytest tests (+ fixtures/*.wav)
+  tests/                 pytest tests (+ fixtures/*.wav)
 frontend/
-  src/
-    voice/voiceSession.ts  WebSocket client, mic streaming, half-duplex + barge-in
-    voice/tts.ts           Plays the backend voice sentence by sentence; falls back to an on-device browser voice
-    meeting/               Meeting recorder client (beep, reminder, wake lock), formatting, API
-    components/            ActivityForm, Combobox, ReviewDialog, VoiceAssistant, ProviderBar, MeetingNotes
-    state/formStore.ts     Form state = single source of truth (sources: AI / manual / default)
-  public/worklets/pcm-recorder.js   16 kHz PCM capture
+  ActivityAssistant.sln
+  ActivityAssistant.Web/   The web screen: ASP.NET Core MVC, laid out like the CRM
+    Program.cs             Pages + a reverse proxy (YARP) that forwards /api and /ws to the backend
+    ViewController/        ActivityView, MeetingNotesView, ConfigurationView (one page, three sections)
+    Controllers/           GET /frontend/health (is the site up, does it reach the backend)
+    Models/ Services/      Backend settings, the backend client (settings cached 30 s), proxy routes
+    Views/                 Razor views: layout, Activity form, review dialog, voice panel, the two other tabs
+    wwwroot/
+      js/voice/voiceSession.js  WebSocket client, mic streaming, half-duplex + barge-in
+      js/voice/tts.js           Plays the backend voice sentence by sentence; falls back to an on-device browser voice
+      js/meeting/               Meeting recorder client (beep, reminder, wake lock), formatting, API
+      js/ui/                    activityForm, combobox (Select2), reviewDialog, voicePanel, meetingNotes, configPanel
+      js/state/formStore.js     Form state = single source of truth (sources: AI / manual / default)
+      worklets/pcm-recorder.js  16 kHz PCM capture
+      lib/                      Bootstrap, Bootstrap Icons, jQuery, Select2, SweetAlert2 (MIT, as in the CRM)
+  ActivityAssistant.Web.Tests/  xUnit: pages, backend-down fallback, the proxy (HTTP, uploads, WebSockets)
+  tests/js/                Vitest + jsdom tests of the browser code (development only)
 docs/TESTING.md          Manual test script
 ```
 
@@ -88,7 +98,7 @@ Browser mic ──16 kHz PCM──► /ws/voice ──► VAD ──utterance─
           └──────────────────────────────────────────────────────────────────────┘
                           │ apply_patch                         │ reply text
                           ▼                                     ▼
-          Browser form (React state)            POST /api/tts ──► Kokoro ──WAV──► speaker
+          Browser form (form store)             POST /api/tts ──► Kokoro ──WAV──► speaker
 ```
 
 **Why it is cheap and fast:**
@@ -121,7 +131,8 @@ Browser mic ──16 kHz PCM──► /ws/voice ──► VAD ──utterance─
 Requirements:
 - Windows, macOS or Linux
 - Python 3.11 or newer
-- Node 20 or newer
+- The [.NET SDK](https://dotnet.microsoft.com/download) 8 or newer (10 recommended) for the web screen
+- Node 20 or newer, only to run the browser-code tests
 - [Ollama](https://ollama.com/download)
 - About 5 GB of free disk space
 
@@ -133,9 +144,10 @@ python -m venv .venv
 pip install -r requirements.txt
 copy .env.example .env            # macOS/Linux: cp .env.example .env
 
-# Frontend
+# Web screen
 cd ../frontend
-npm install
+dotnet build ActivityAssistant.sln
+npm install                       # optional: only for the browser-code tests
 ```
 
 ## 4. Model downloads (one time, needs internet)
@@ -157,7 +169,7 @@ ollama serve
 # Terminal 2
 cd backend && .venv\Scripts\activate && uvicorn app.main:app --port 8000
 # Terminal 3
-cd frontend && npm run dev
+cd frontend/ActivityAssistant.Web && dotnet run
 ```
 
 Open http://localhost:5173 and click **Fill by voice**. The panel shows:
@@ -169,6 +181,10 @@ You can also type into the panel, for example if no microphone is connected.
 
 Check readiness at any time: http://localhost:8000/api/providers/health
 
+**How the web screen reaches the backend.** The browser talks only to the web screen (port 5173). It forwards `/api/...` and `/ws/...` to the backend on 127.0.0.1:8000 unchanged and streamed, WebSockets included, adding about 1 ms per request. The backend's settings are put in the page when it is drawn, so the form opens without waiting for a request. If the backend is down, the page still opens and the form can be filled by hand. On a server, Caddy sends `/api` and `/ws` straight to the backend and only the pages to the web screen.
+
+Other ports or addresses: `dotnet run --urls http://localhost:5200 --Backend:BaseUrl http://127.0.0.1:8001`, or the `Backend` section of `appsettings.json`. If the page's address changes, add it to `ALLOWED_ORIGINS` in `backend/.env`.
+
 **Putting it on a server for phones and laptops:** see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
 
 ## 6. Configuration
@@ -179,6 +195,8 @@ All settings live in `backend/.env`; see [backend/.env.example](backend/.env.exa
 - Every field accepts any text: names not in the lists, any Activity Format.
 - Missing fields don't block saving.
 - Typed names are saved as entered and marked "Not in list".
+- The voice assistant only ever fills a name from the lists, in both modes. A name it heard that is not clearly one of them is asked about ("Did you mean ...?") or left out with "I couldn't find ...": it never becomes a new client.
+- **Learned names:** when the assistant could not place a name and you then choose the person (by voice, or in the dropdown), it remembers how it heard that name; next time it picks that person directly. Correcting its choice in the dropdown replaces what it learned. Learned names are kept apart from the records (which are never changed); list or remove them with `GET` / `DELETE /api/crm/config/learned-names`.
 
 The assistant still never invents values. When a name matches two real records, it still asks which one. Set `true` to allow only list options and to enforce the required fields.
 
@@ -188,10 +206,13 @@ The assistant still never invents values. When a name matches two real records, 
 |---|---|---|---|---|
 | base | 142 MB | 2.4 s | all correct / misheard "ABC Capital" as "ABC Capitol" | Superseded by base.en |
 | **base.en** | 142 MB | 0.8 s | with name hints, as accurate as `small` without them on the 18-clip test | Fastest; English only; weaker with strong accents |
-| **small** (default) | 466 MB | 3.8 s | all correct / all correct | Best on a laptop or CPU server |
+| small | 466 MB | 3.8 s | all correct / all correct | Multilingual; `small.en` is better for English |
+| **small.en** (default) | 466 MB | 2.7 s | 10 activity sentences, 4 voices, room noise: 0 % word errors and 17/17 names with name hints (base.en: 2.5 %, 15/17; without hints 3.7 %, 12/17) | Best on a laptop or CPU server |
 | **large-v3-turbo** | 1.6 GB | 11.6 s (≈0.5 s on a GPU, estimate) | all correct / all correct | Best on a GPU server; strongest with accents |
 
-**Name hints** (`WHISPER_NAME_HINTS=true`, default): Whisper is told the client and company names from the catalog, so unusual names are spelled right ("Fabrikam" instead of "Faber-Cam", "Granite Peak" instead of "Grait Peak"). This costs no time and raised `small` from 79 to 83 of 84 key words on an 18-clip test (9 form sentences, clean and with office noise). On a noise-only clip, no names were invented. With very large catalogs only the first ~700 characters of names fit.
+**Name hints** (`WHISPER_NAME_HINTS=true`, default): Whisper is told the client and company names from the catalog, so unusual names are spelled right ("Fabrikam" instead of "Faber-Cam", "Granite Peak" instead of "Grait Peak"). This costs no time and raised `small` from 79 to 83 of 84 key words on an 18-clip test (9 form sentences, clean and with office noise). On a noise-only clip, no names were invented. Whisper reads only ~700 characters of names, so with a large list (the CRM's thousands of clients) it is told the clients, deals and companies of the latest saved activities first, then each whole list that still fits.
+
+**Microphone audio:** the browser records at 48 kHz (or 44.1 kHz); the page low-pass filters it at 7.6 kHz before taking the 16 kHz Whisper needs. Without the filter, hiss and "s"/"sh" sounds above 8 kHz folded back into the speech band as distortion.
 
 **Fastest setup on a CPU laptop:** `WHISPER_MODEL=base.en` and `OLLAMA_MODEL=qwen2.5:1.5b`. Fields fill about 7 s after you stop talking, instead of about 14 s with `small` + `qwen2.5:3b`. The cost is some accuracy: 7/8 on the benchmark, and weaker on strong accents. On this laptop the wait is mostly the language model writing its answer (about 90 tokens at 10 tokens/s for 3b, 20 for 1.5b). Shorter field names, more CPU threads and an optional-field schema were tried and didn't help. Two checks catch the small model's typical slips. A deal is kept only if one is named ("deal", "IPO", "placement"…) or it matches a real deal, so the topic isn't copied into the deal field. Notes that merely repeat the whole sentence are dropped when its details already went into their own fields. A GPU server brings the whole turn to about 2 s (estimate).
 
@@ -282,7 +303,7 @@ The **Configuration** tab, beside Meeting notes, holds everything this needs:
 - **Client lists from the CRM:** the CRM lists fund clients and company execs at different addresses, with one API key. Add each address on the tab (up to 10, each marked Fund Client or Company Exec), or set `CRM_CLIENTS_URL` and `CRM_EXECS_URL`. The form's Fund Client list becomes all of them merged. Each client keeps its CRM number (sent as IdFrep or IdComprep), so no mapping is needed. A list in pages (`?pageIndex=1&pageSize=10&offset=1`) is read to its last page. "Test" shows what each address would bring and changes nothing. The lists are refreshed on a schedule. If one address fails, its clients from before are kept while the others update. The demo clients stay until the CRM's clients are loaded, then give way to them.
 - **Sending:** what was sent, what waits and why, and the exact JSON of each activity.
 
-Set `CONFIG_PASSWORD` in `backend/.env` on any shared server: without it, anyone who can open the app can change these values. The voice assistant has no access to the tab. The tab saves to `crm_config.json` and `crm_ids.json` beside the database. The reference is [`deploy/package/API.txt`](deploy/package/API.txt), section 8. The tests are in `backend/tests/test_crm.py` and `frontend/src/components/ConfigPanel.test.tsx`.
+Set `CONFIG_PASSWORD` in `backend/.env` on any shared server: without it, anyone who can open the app can change these values. The voice assistant has no access to the tab. The tab saves to `crm_config.json` and `crm_ids.json` beside the database. The reference is [`deploy/package/API.txt`](deploy/package/API.txt), section 8. The tests are in `backend/tests/test_crm.py` and `frontend/tests/js/ui/configPanel.test.js`.
 
 ## 7. Hardware requirements and resource use
 
@@ -320,8 +341,9 @@ The provider only transcribes, fills the JSON schema or speaks. All decisions an
 ## 9. Tests
 
 ```bash
-cd backend && pytest -q            # 234 tests, ~60 s
-cd frontend && npx vitest run      # 74 tests
+cd backend && pytest -q                       # backend, ~60 s
+cd frontend && npx vitest run                 # browser code (jsdom, with the real jQuery/Select2/Bootstrap)
+cd frontend && dotnet test ActivityAssistant.sln   # web screen: pages, fallback, proxy, WebSockets
 ```
 
 The suites cover:

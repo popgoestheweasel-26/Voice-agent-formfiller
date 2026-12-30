@@ -1,6 +1,7 @@
 <#
 .SYNOPSIS
-  Removes the Windows services of the Activity Voice Assistant (ActivityAssistant, Caddy; with
+  Removes the Windows services of the Activity Voice Assistant (ActivityAssistant,
+  ActivityAssistantWeb, Caddy; with
   -AlsoOllama also Ollama), its firewall rule and the backup task. Files, settings and data are kept:
   delete C:\ActivityAssistant yourself once the saved activities and meetings are no longer needed.
 
@@ -12,7 +13,7 @@ param(
     [switch]$AlsoOllama
 )
 $ErrorActionPreference = "Stop"
-$names = @("Caddy", "ActivityAssistant")
+$names = @("Caddy", "ActivityAssistantWeb", "ActivityAssistant")
 if ($AlsoOllama) { $names += "Ollama" }
 foreach ($name in $names) {
     if (Get-Service -Name $name -ErrorAction SilentlyContinue) {

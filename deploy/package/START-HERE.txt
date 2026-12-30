@@ -8,7 +8,7 @@ use. No cloud AI and no per-use cost. Users only need a browser on a laptop or p
 
     Users' browsers ----https----+
                                  +--> https://assistant.yourcompany.com  (Caddy, ports 443/80)
-    Your other apps ---https API-+         |-- /            web screen
+    Your other apps ---https API-+         |-- /            web screen (ASP.NET Core on 127.0.0.1:5080)
                                            |-- /api/...     API   (API.txt)
                                            |-- /ws/...      live voice / meeting audio
                                            +--> backend on 127.0.0.1:8000 --> Ollama on 127.0.0.1:11434
@@ -18,7 +18,7 @@ In this package
     API.txt                 the API, for applications that use the server
     VERSION.txt             package version
     backend/                the Python service (settings, data and models are created on the server)
-    frontend/dist/          the web screen, ready to serve
+    frontend/site/          the web screen (ASP.NET Core MVC), built; runs on Windows and Linux
     deploy/windows/         install.ps1, check.ps1, backup.ps1, uninstall.ps1
     deploy/install-linux.sh Linux installer
     deploy/                 configuration used by the installers (Caddy, services, settings template)
@@ -65,6 +65,8 @@ W1. Install the prerequisites (once, as Administrator)
       Copy win64\nssm.exe to C:\Windows\System32.
     - Caddy, the https web server (free): https://caddyserver.com/download, platform Windows amd64.
       Save the downloaded file as C:\Program Files\Caddy\caddy.exe
+    - The ASP.NET Core Runtime, for the web screen (free): https://dotnet.microsoft.com/download/dotnet/10.0,
+      "ASP.NET Core Runtime 10.0 - Windows Hosting Bundle". Version 8 or newer works.
     - GPU servers only: the current NVIDIA driver; "nvidia-smi" in a command prompt must list the GPU.
 
 W2. Copy the package to the server and unblock it (PowerShell as Administrator)
@@ -79,10 +81,11 @@ W3. Install
         ... install.ps1 -Domain assistant.corp.local -CertFile C:\certs\assistant.crt -KeyFile C:\certs\assistant.key
 
     It installs to C:\ActivityAssistant (data in C:\ActivityAssistant\data), detects the GPU,
-    picks and downloads the models, and creates three Windows services that start with Windows:
-        Ollama              the language model            127.0.0.1:11434
-        ActivityAssistant   the backend and API           127.0.0.1:8000
-        Caddy               https for the screen and API  ports 443 and 80 (firewall opened)
+    picks and downloads the models, and creates four Windows services that start with Windows:
+        Ollama                 the language model            127.0.0.1:11434
+        ActivityAssistant      the backend and API           127.0.0.1:8000
+        ActivityAssistantWeb   the web screen                127.0.0.1:5080
+        Caddy                  https for the screen and API  ports 443 and 80 (firewall opened)
     The first run takes 15-40 minutes, mostly downloads. Useful options:
         -DataDir E:\AssistantData          activities, attachments, meetings, logs elsewhere
         -Hardware cpu                      CPU models even if a GPU is present
@@ -92,7 +95,7 @@ W3. Install
 
 W4. Check
         powershell -ExecutionPolicy Bypass -File C:\ActivityAssistant\deploy\windows\check.ps1
-    Every line should say OK. Logs: C:\ActivityAssistant\data\logs (service.log, caddy.log, ollama.log)
+    Every line should say OK. Logs: C:\ActivityAssistant\data\logs (service.log, web.log, caddy.log, ollama.log)
     Then open https://assistant.yourcompany.com from a laptop.
 
 W5. Protect access (before sharing the address)
@@ -166,13 +169,16 @@ L2. Copy the package to the server and install
         sudo bash deploy/install-linux.sh --domain assistant.yourcompany.com
     Internal server with a company certificate:
         sudo bash deploy/install-linux.sh --domain assistant.corp.local --cert assistant.crt --key assistant.key
-    It installs Ollama and Caddy (it asks first; --yes skips the questions), the backend as the
-    service activity-assistant, the firewall (SSH, 80, 443) and a nightly backup to
+    It installs Ollama, Caddy and the ASP.NET Core runtime (it asks first where needed; --yes skips
+    the questions), the backend as the service activity-assistant, the web screen as the service
+    activity-assistant-web, the firewall (SSH, 80, 443) and a nightly backup to
     /var/backups/activity-assistant. Other options: sudo bash deploy/install-linux.sh --help
 
 L3. Check
         curl -s http://127.0.0.1:8000/api/providers/health        -> "ready": true
+        curl -s http://127.0.0.1:5080/frontend/health              -> "backend_reachable": true
         journalctl -u activity-assistant -n 50
+        journalctl -u activity-assistant-web -n 50
     Then open https://assistant.yourcompany.com from a laptop.
 
 L4. Protect access (before sharing the address): as in W5, with
@@ -246,8 +252,8 @@ so the installer stops if a meeting is in progress. Update outside meeting hours
   Windows:  powershell -ExecutionPolicy Bypass -File C:\ActivityAssistant\deploy\windows\uninstall.ps1 -AlsoOllama
             Removes the services, the firewall rule and the backup task. Delete C:\ActivityAssistant
             yourself once the data is no longer needed.
-  Linux:    sudo systemctl disable --now activity-assistant caddy
-            sudo rm /etc/systemd/system/activity-assistant.service /etc/cron.d/activity-backup
+  Linux:    sudo systemctl disable --now activity-assistant-web activity-assistant caddy
+            sudo rm /etc/systemd/system/activity-assistant.service /etc/systemd/system/activity-assistant-web.service /etc/cron.d/activity-backup
             The data stays in /var/lib/activity-assistant.
 
 
@@ -273,6 +279,11 @@ so the installer stops if a meeting is in progress. Update outside meeting hours
   Whisper runs on "cpu" on a GPU server         nvidia-smi must work; reinstall with -Hardware gpu / --gpu.
   ActivityAssistant keeps restarting            data\logs\service.log (Windows),
                                                 journalctl -u activity-assistant (Linux)
+  The address gives "502 Bad Gateway" while     The web screen is not running: data\logs\web.log
+  /api/health answers                           (Windows), journalctl -u activity-assistant-web
+                                                (Linux). It needs the ASP.NET Core Runtime 8+.
+  The form says "The assistant's server did     The web screen cannot reach the backend; the form
+  not answer"                                   still works by hand. check.ps1 / L3 show why.
   Port 11434 already in use (Windows)           The Ollama tray app is still running (W1).
   Replies slow                                  Normal on CPU (6-10 s). docs/DEPLOYMENT.md, sections 15-16.
 
@@ -281,7 +292,19 @@ so the installer stops if a meeting is in progress. Update outside meeting hours
 9. WHAT HAS BEEN TESTED
 =====================================================================================================
 
-  Before this package was made (Windows 10, no GPU), from this zip:
+  The web screen (ASP.NET Core, which replaced the earlier screen), on Windows 10 with no GPU:
+    - automated tests: the pages, the screen with the backend down (form still usable by hand),
+      the health check, and the forwarding of /api and /ws to the backend (40 MB uploads,
+      streamed answers, WebSocket text and audio frames); the browser code in a test browser;
+    - the built frontend/site from this zip started on its own (about 90 MB of memory); the
+      screen run against the real backend: every request answered the same as directly, about
+      1 ms slower; the voice connection as fast as directly; requests from other sites refused;
+    - the three tabs opened in Microsoft Edge without script errors.
+  Not tested yet for the web screen: the ActivityAssistantWeb / activity-assistant-web services
+  as the installers set them up, and Caddy sending the pages to it (Caddy was not available on
+  the test computer). check.ps1 and L3 check both.
+
+  Before the web screen was replaced (Windows 10, no GPU), from the earlier zip:
     - install.ps1 -NoService into a new folder: Python environment, models, settings, Caddy
       configuration; the installed server starting offline with Whisper, Ollama and Piper ready;
     - a second run as an update, adding a company certificate: settings, data and the install

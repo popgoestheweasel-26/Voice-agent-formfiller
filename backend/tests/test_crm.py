@@ -716,6 +716,57 @@ def test_another_answer_shape_bearer_key_and_post(make_app, client_list, fast):
         crm_server.close()
 
 
+# The shape of the CRM's own /services/fundreps answer: one entry per person at a fund. FrepName
+# is in every entry but empty; the person's name is in First/Middle/LastName.
+FUND_REPS = {"success": True, "data": [
+    {"IdFrep": 501, "FirstName": "Asha", "MiddleName": None, "LastName": "Rao", "FrepName": None,
+     "FundName": "HDFC AMC", "Designation": "Fund Manager"},
+    {"IdFrep": 502, "FirstName": "Vikram", "MiddleName": "K", "LastName": "Mehta", "FrepName": None,
+     "FundName": "HDFC AMC", "Designation": "Analyst"},
+    {"IdFrep": 503, "FirstName": "Asha", "MiddleName": "", "LastName": "Rao", "FrepName": None,
+     "FundName": "Kotak AMC", "Designation": None},
+    {"IdFrep": 504, "FirstName": "", "MiddleName": None, "LastName": None, "FrepName": None,
+     "FundName": "SBI Pension Desk", "Designation": None},
+]}
+
+
+def test_fund_reps_are_named_after_the_person_and_described_by_fund_and_role():
+    from app.integration.crm_clients import parse_clients, sublabel
+    out = parse_clients(FUND_REPS, {"client_type": "fund"})
+    assert out["detected"]["name_field"] == "FirstName+MiddleName+LastName|FundName"
+    assert out["detected"]["description_field"] == "FundName+Designation"
+    assert out["rows"] == [("501", "Asha Rao", "HDFC AMC, Fund Manager"), ("502", "Vikram K Mehta", "HDFC AMC, Analyst"),
+                           ("503", "Asha Rao", "Kotak AMC"), ("504", "SBI Pension Desk", "")]
+    assert sublabel("fund", "HDFC AMC, Fund Manager") == "Fund Client · HDFC AMC, Fund Manager"
+
+
+def test_a_name_field_given_on_the_tab_still_wins_over_the_person_name():
+    from app.integration.crm_clients import parse_clients
+    out = parse_clients(FUND_REPS, {"client_type": "fund", "name_field": "FundName", "description_field": "Designation"})
+    assert [r[1] for r in out["rows"]] == ["HDFC AMC", "HDFC AMC", "Kotak AMC", "SBI Pension Desk"]
+
+
+async def test_the_voice_assistant_tells_people_at_one_fund_apart():
+    from datetime import date
+
+    from app.assistant.engine import Engine
+    from app.catalog import Catalog, CatalogOption
+    from app.integration.crm_clients import option_id, parse_clients, sublabel
+    from tests.conftest import FakeBrowser, FakeLLM, blank
+    rows = parse_clients(FUND_REPS, {"client_type": "fund"})["rows"]
+    catalog = Catalog(CatalogOption(option_id("fund", i), "clients", n, sublabel("fund", d)) for i, n, d in rows)
+    browser = FakeBrowser()
+    eng = Engine(catalog, browser, FakeLLM(blank(fund_client={"name": "Vikram Mehta", "qualifier": None},
+                                                 activity_format="Call")), lambda: date(2026, 12, 24))
+    await eng.handle("I had a call with Vikram Mehta.")
+    assert browser.state.fund_client.id == "crm-frep-502"
+    browser = FakeBrowser()
+    eng = Engine(catalog, browser, FakeLLM(blank(fund_client={"name": "Asha Rao", "qualifier": "Kotak"},
+                                                 activity_format="Call")), lambda: date(2026, 12, 24))
+    await eng.handle("I had a call with Asha Rao from Kotak.")
+    assert browser.state.fund_client.id == "crm-frep-503"     # two Asha Raos: the fund tells them apart
+
+
 def test_a_client_added_by_hand_and_then_in_a_crm_list_is_not_listed_twice(make_app, client_list):
     funds, execs = client_list(), client_list(body=EXECS)
     c = make_app("https://crm.example.com/services/activities", ids={})
@@ -897,3 +948,23 @@ def test_the_demo_clients_stay_until_the_crm_clients_are_in(make_app, client_lis
     fake.status, fake.body = 200, {"data": EXEC_PEOPLE[:3]}
     assert c.post("/api/crm/config/clients-source/load").status_code == 200
     assert [o["label"] for o in c.get("/api/options/clients?limit=50").json()] == ["Exec 01", "Exec 02", "Exec 03"]
+
+
+def test_names_the_assistant_learned_are_listed_used_and_can_be_forgotten(make_app):
+    import app.main as main
+    c = make_app("https://crm.example.com/services/activities")
+    main.learn_heard_name("clients", "Vikram Meera", "cli-001")
+    assert main.catalog().resolve("clients", "Vikram Meera").option.id == "cli-001"   # used at once
+    names = c.get("/api/crm/config/learned-names").json()["names"]
+    assert [(n["kind"], n["heard"], n["option_id"], n["label"]) for n in names] == \
+        [("clients", "vikram meera", "cli-001", "ABC Capital")]
+    r = c.request("DELETE", "/api/crm/config/learned-names", json={"kind": "clients", "heard": "Vikram Meera"})
+    assert r.status_code == 200 and r.json()["names"] == []
+    assert main.catalog().resolve("clients", "Vikram Meera").status != "matched"
+    assert c.request("DELETE", "/api/crm/config/learned-names", json={"kind": "clients", "heard": "x"}).status_code == 404
+
+
+def test_learned_names_need_the_configuration_password(make_app):
+    c = make_app("https://crm.example.com/services/activities", CONFIG_PASSWORD="open-sesame-123")
+    assert c.get("/api/crm/config/learned-names").status_code == 401
+    assert c.request("DELETE", "/api/crm/config/learned-names", json={"kind": "clients", "heard": "a"}).status_code == 401

@@ -1,0 +1,151 @@
+@model AppShellViewModel
+@{
+    var free = !Model.Meta.StrictValidation;
+}
+@* The Activity form. Every control is driven by the form state in js/state/formStore.js, so
+   values filled by voice and by hand go through the same path (js/ui/activityForm.js). *@
+<div class="aa-card">
+    <header class="aa-card-header">
+        <div>
+            <h1 id="activity-title" class="aa-title">Activity</h1>
+            <p class="aa-subtitle">Record details of meetings, by hand or by voice</p>
+        </div>
+        <button type="button" class="btn btn-dark btn-aa" id="open-review">
+            <i class="bi bi-list-check"></i> Review &amp; Save
+        </button>
+    </header>
+
+    <div class="aa-saved d-none" id="last-saved" role="status">
+        <i class="bi bi-check-circle"></i> <span></span>
+    </div>
+
+    @if (!Model.MetaFromBackend)
+    {
+        <div class="aa-banner aa-banner-warning" id="backend-offline-banner" role="status">
+            <i class="bi bi-wifi-off"></i>
+            The assistant's server did not answer. You can still fill the form by hand; it is saved when the server is back.
+        </div>
+    }
+
+    <form class="aa-form" id="activity-form" autocomplete="off" novalidate onsubmit="return false">
+        <div class="aa-field" id="field-fund_client" data-field="fund_client">
+            <div class="aa-label-row">
+                <label for="input-fund_client" class="aa-label">Fund Client / Company Exec<span class="aa-req">*</span><span class="aa-voice-badge" hidden><i class="bi bi-stars"></i> Voice</span></label>
+                <label class="aa-check" id="field-corporate_access" data-field="corporate_access">
+                    <input type="checkbox" id="input-corporate_access" /> Corporate Access <span class="aa-voice-badge" hidden>Voice</span>
+                </label>
+            </div>
+            <div class="aa-control">
+                <select id="input-fund_client" class="aa-combobox" data-kind="clients" data-placeholder="Select, or type to search"></select>
+            </div>
+            <p class="aa-note" hidden></p>
+        </div>
+
+        <div class="aa-field" id="field-deal" data-field="deal">
+            <div class="aa-label-row">
+                <label for="input-deal" class="aa-label">Tag a Deal<span class="aa-voice-badge" hidden><i class="bi bi-stars"></i> Voice</span></label>
+            </div>
+            <div class="aa-control">
+                <select id="input-deal" class="aa-combobox" data-kind="deals" data-placeholder="Choose an option"></select>
+            </div>
+            <p class="aa-note" hidden></p>
+        </div>
+
+        <div class="aa-field" id="field-date" data-field="date">
+            <div class="aa-label-row"><label for="input-date" class="aa-label">Date<span class="aa-voice-badge" hidden><i class="bi bi-stars"></i> Voice</span></label></div>
+            <div class="aa-control"><input id="input-date" type="date" class="aa-input" /></div>
+            <p class="aa-note" hidden></p>
+        </div>
+
+        <div class="aa-field" id="field-time" data-field="time">
+            <div class="aa-label-row"><label for="input-time" class="aa-label">Time:<span class="aa-voice-badge" hidden><i class="bi bi-stars"></i> Voice</span></label></div>
+            <div class="aa-control"><input id="input-time" type="time" class="aa-input" /></div>
+            <p class="aa-note" hidden></p>
+        </div>
+
+        <div class="aa-field" id="field-topic" data-field="topic">
+            <div class="aa-label-row"><label for="input-topic" class="aa-label">Topic<span class="aa-voice-badge" hidden><i class="bi bi-stars"></i> Voice</span></label></div>
+            <div class="aa-control">
+                <input id="input-topic" class="aa-input" placeholder="Enter Meeting Title" maxlength="@(free ? 2000 : 200)" />
+            </div>
+            <p class="aa-note" hidden></p>
+        </div>
+
+        <div class="aa-field" id="field-activity_format" data-field="activity_format">
+            <div class="aa-label-row"><label for="input-activity_format" class="aa-label">Activity Format<span class="aa-req">*</span><span class="aa-voice-badge" hidden><i class="bi bi-stars"></i> Voice</span></label></div>
+            <div class="aa-control">
+                <select id="input-activity_format" class="aa-combobox" data-placeholder="@(free ? "Choose or type a format" : "Choose an option")">
+                    <option value=""></option>
+                    @foreach (var f in Model.Meta.ActivityFormats)
+                    {
+                        <option value="@f">@f</option>
+                    }
+                </select>
+            </div>
+            <p class="aa-note" hidden></p>
+        </div>
+
+        <div class="aa-field" id="field-companies" data-field="companies">
+            <div class="aa-label-row"><label for="input-companies" class="aa-label">Companies Discussed<span class="aa-voice-badge" hidden><i class="bi bi-stars"></i> Voice</span></label></div>
+            <div class="aa-control">
+                <select id="input-companies" class="aa-combobox" data-kind="companies" multiple data-placeholder="Type to Search..."></select>
+            </div>
+            <p class="aa-note" hidden></p>
+        </div>
+
+        <div class="aa-field" id="field-research" data-field="research">
+            <div class="aa-label-row"><label for="input-research" class="aa-label">Research Discussed<span class="aa-voice-badge" hidden><i class="bi bi-stars"></i> Voice</span></label></div>
+            <div class="aa-control">
+                <select id="input-research" class="aa-combobox" data-kind="research" multiple data-placeholder="Type to Search..."></select>
+            </div>
+            <p class="aa-note" hidden></p>
+        </div>
+
+        <div class="aa-field aa-span-2">
+            <label class="aa-check aa-check-lg" id="field-cc_internal_team" data-field="cc_internal_team">
+                <input type="checkbox" id="input-cc_internal_team" /> Cc Internal Team <span class="aa-voice-badge" hidden>Voice</span>
+            </label>
+        </div>
+
+        <div class="aa-field aa-span-2" id="field-files" data-field="files">
+            <div class="aa-label-row">
+                <label for="input-files" class="aa-label">Select Files <span class="aa-muted" id="files-count">0 / @Model.Meta.MaxFiles files</span></label>
+            </div>
+            <div class="aa-files">
+                <button type="button" class="btn btn-light btn-sm aa-files-btn" id="choose-files"><i class="bi bi-paperclip"></i> Choose Files</button>
+                <span class="aa-muted" id="files-chosen">No file chosen</span>
+                <input id="input-files" type="file" multiple hidden />
+            </div>
+            <ul class="aa-file-list" id="file-list"></ul>
+            <p class="aa-empty" id="files-empty">No file selected</p>
+        </div>
+
+        <div class="aa-field aa-span-2">
+            <button type="button" class="aa-mic-btn" id="form-mic" title="Fill this form by voice" aria-label="Fill this form by voice">
+                <i class="bi bi-mic"></i>
+            </button>
+        </div>
+
+        <div class="aa-field aa-span-2" id="field-notes" data-field="notes">
+            <ul class="nav nav-tabs aa-tabs" role="tablist">
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link active" id="tab-notes" data-bs-toggle="tab" data-bs-target="#pane-notes" type="button" role="tab" aria-controls="pane-notes" aria-selected="true">Notes</button>
+                </li>
+                <li class="nav-item" role="presentation">
+                    <button class="nav-link" id="tab-transcription" data-bs-toggle="tab" data-bs-target="#pane-transcription" type="button" role="tab" aria-controls="pane-transcription" aria-selected="false">Transcription</button>
+                </li>
+            </ul>
+            <div class="tab-content aa-tab-content">
+                <div class="tab-pane fade show active" id="pane-notes" role="tabpanel" aria-labelledby="tab-notes">
+                    <div id="notes-editor" class="aa-editor" data-placeholder="Start typing or paste content from Word..."></div>
+                </div>
+                <div class="tab-pane fade" id="pane-transcription" role="tabpanel" aria-labelledby="tab-transcription">
+                    <div class="aa-transcription" id="transcription">
+                        <span class="aa-empty">Your spoken words appear here, verbatim, while the voice assistant is on.</span>
+                    </div>
+                </div>
+            </div>
+            <p class="aa-note" hidden></p>
+        </div>
+    </form>
+</div>
