@@ -84,9 +84,10 @@ export interface Meta {
   max_file_bytes: number;
   /** false: the form accepts any input (free-text options, any format, nothing required). */
   strict_validation: boolean;
-  tts_engine: "piper" | "browser";
+  tts_engine: "kokoro" | "piper" | "browser";
   /** Default for talking over the assistant: off | low | normal | high. */
   barge_in?: string;
+  mic_sensitivity?: string;
 }
 
 export interface ProviderHealth {

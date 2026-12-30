@@ -26,6 +26,8 @@ os.environ["CONFIG_PASSWORD"] = ""
 os.environ["CRM_CLIENTS_URL"] = ""
 os.environ["CRM_EXECS_URL"] = ""
 os.environ["CRM_CLIENTS_API_KEY"] = ""
+# Test apps do not load the speech voice at start (the real voice is tested on its own).
+os.environ.setdefault("TTS_PRELOAD", "false")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 

@@ -236,7 +236,7 @@ async def test_repeat_question_without_llm():
 async def test_guided_mode_asks_in_order_and_switches():
     llm = FakeLLM(blank(fund_client={"name": "ABC Capital", "qualifier": None}))
     browser, eng = make(llm, mode="guided")
-    assert "Who was the activity with" in eng.greeting().reply
+    assert eng.greeting().reply.startswith("Hello. Who was the activity with")   # just hello, then the question
     out = await eng.handle("It was with ABC Capital")
     assert browser.state.fund_client.id == "cli-001"
     assert "a call, an email, a meeting in person or online" in out.reply

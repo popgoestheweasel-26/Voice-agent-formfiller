@@ -12,7 +12,8 @@ vi.mock("./tts", () => ({
 }));
 
 import {
-  __micChunkForTests as chunk, __setSocketForTests, configureBargeIn, handleServerMessage, setBargeInSensitivity, useVoice,
+  __micChunkForTests as chunk, __setSocketForTests, configureBargeIn, configureMic, handleServerMessage, setBargeInSensitivity,
+  setMicSensitivity, useVoice,
 } from "./voiceSession";
 
 let audioSent = 0;
@@ -101,5 +102,31 @@ describe("talking over the assistant", () => {
     expect(useVoice.getState().bargeIn).toBe("high");
     expect(localStorage.getItem("voice.bargeIn")).toBe("high");
     localStorage.removeItem("voice.bargeIn");
+  });
+});
+
+describe("microphone sensitivity", () => {
+  afterEach(() => { localStorage.removeItem("voice.micSensitivity"); useVoice.setState({ micSensitivity: "normal" }); });
+
+  it("is sent to the server at once and remembered in this browser", () => {
+    setMicSensitivity("high");
+    expect(useVoice.getState().micSensitivity).toBe("high");
+    expect(messages).toContainEqual({ type: "mic_sensitivity", level: "high" });
+    expect(localStorage.getItem("voice.micSensitivity")).toBe("high");
+  });
+
+  it("takes the server default unless this browser has its own choice", () => {
+    configureMic("low");
+    expect(useVoice.getState().micSensitivity).toBe("low");
+    setMicSensitivity("high");
+    configureMic("low");
+    expect(useVoice.getState().micSensitivity).toBe("high");
+  });
+
+  it("ignores unknown levels", () => {
+    configureMic("loudest");
+    setMicSensitivity("loudest" as never);
+    expect(useVoice.getState().micSensitivity).toBe("normal");
+    expect(messages.some((m) => m.type === "mic_sensitivity")).toBe(false);
   });
 });

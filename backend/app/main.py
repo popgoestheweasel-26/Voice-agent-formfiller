@@ -59,13 +59,17 @@ async def lifespan(app: FastAPI):
             except Exception as e:  # noqa: BLE001
                 logging.getLogger("whisper").warning("whisper preload failed: %s", e)
         app.state.preload = asyncio.create_task(preload())
-    if settings.tts_engine == "piper" and settings.piper_preload:
-        async def preload_piper() -> None:
+    voice = app.state.providers.tts()
+    if voice is not None and settings.piper_preload:
+        if settings.tts_engine == "kokoro" and voice.name == "piper":
+            logging.getLogger("tts").warning("Kokoro voice not available, speaking with Piper: run "
+                                             "python -m app.download_models (and pip install kokoro-onnx)")
+        async def preload_voice() -> None:
             try:
-                await asyncio.to_thread(app.state.providers.piper().preload)
+                await asyncio.to_thread(voice.preload)
             except Exception as e:  # noqa: BLE001
-                logging.getLogger("piper").warning("piper preload failed: %s", e)
-        app.state.preload_piper = asyncio.create_task(preload_piper())
+                logging.getLogger("tts").warning("%s preload failed: %s", voice.name, e)
+        app.state.preload_piper = asyncio.create_task(preload_voice())
     yield
     # Server stopping mid-meeting: keep the audio file intact. At the next start the meeting is
     # marked "interrupted" with its transcript, the audio becomes a WAV, and it can be summarised.
@@ -183,6 +187,7 @@ def meta() -> dict:
         "strict_validation": settings.strict_validation,
         "tts_engine": settings.tts_engine,
         "barge_in": settings.barge_in_sensitivity,
+        "mic_sensitivity": settings.mic_sensitivity,
         "meeting": {"reminder_s": settings.meeting_reminder_s, "max_s": settings.meeting_max_s,
                     "resume_s": settings.meeting_resume_s, "keep_audio": settings.meeting_keep_audio},
     }
@@ -194,14 +199,16 @@ class SpeakRequest(BaseModel):
 
 @app.post("/api/tts")
 async def tts(body: SpeakRequest, request: Request) -> Response:
-    """Speak an assistant reply with Piper. Returns audio/wav. Text is not logged."""
+    """Speak an assistant reply with the local voice (Kokoro, or Piper). Returns audio/wav.
+    Text is not logged."""
     origin = request.headers.get("origin")
     if origin and origin not in settings.allowed_origins:
         raise HTTPException(403, "origin not allowed")
-    if settings.tts_engine != "piper":
-        raise HTTPException(503, "Piper is turned off (TTS_ENGINE=browser)")
+    voice = app.state.providers.tts()
+    if voice is None:
+        raise HTTPException(503, "The server voice is turned off (TTS_ENGINE=browser)")
     try:
-        wav = await app.state.providers.piper().synthesize(body.text)
+        wav = await voice.synthesize(body.text)
     except ProviderError as e:
         raise HTTPException(503, str(e)) from e
     return Response(wav, media_type="audio/wav", headers={"Cache-Control": "no-store"})

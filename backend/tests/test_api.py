@@ -52,6 +52,9 @@ class FakeProviders:
     def piper(self):
         return self._piper
 
+    def tts(self):
+        return self._piper
+
     async def health(self):
         return {"ready": True}
 
@@ -111,12 +114,13 @@ def test_the_screen_search_matches_as_you_type(client):
 
 def test_meta_and_health(client):
     meta = client.get("/api/meta").json()
-    assert meta["strict_validation"] is False and meta["tts_engine"] == "piper"   # no input restrictions by default
+    assert meta["strict_validation"] is False and meta["tts_engine"] == "kokoro"   # no input restrictions by default
     assert not {"default_ai_mode", "online_available"} & set(meta)   # no online mode any more
-    assert meta["barge_in"] == "normal"
+    assert meta["barge_in"] == "normal" and meta["mic_sensitivity"] == "normal"
     h = client.get("/api/providers/health").json()
     assert {"ready", "speech", "llm", "tts"} <= set(h)
-    assert (h["speech"]["provider"], h["llm"]["provider"], h["tts"]["provider"]) == ("whisper-local", "ollama", "piper")
+    assert (h["speech"]["provider"], h["llm"]["provider"]) == ("whisper-local", "ollama")
+    assert h["tts"]["provider"] in ("kokoro", "piper")          # Piper only when Kokoro is not installed
 
 
 def test_tts_returns_wav_from_piper(client):
@@ -179,7 +183,6 @@ def test_websocket_text_turn_fills_form(client):
         ws.send_text(json.dumps({"type": "hello", "form_state": {}, "today": "2026-12-24"}))
         ready, _ = _drain_until(ws, "ready")
         assert ready["local"] is True and ready["llm"]["ok"] is True
-        _drain_until(ws, "assistant")  # greeting
         ws.send_text(json.dumps({"type": "text", "text": "I had a call with ABC Capital"}))
         patch_msg, seen = _drain_until(ws, "apply_patch")
         assert patch_msg["patch"]["fund_client"]["id"] == "cli-001"
@@ -200,7 +203,7 @@ def test_websocket_audio_goes_through_vad_and_speech(client):
     audio = np.concatenate([silence(0.6), load("clear.wav"), silence(1.2)]).tobytes()
     with client.websocket_connect("/ws/voice") as ws:
         ws.send_text(json.dumps({"type": "hello", "form_state": {}, "today": "2026-12-24"}))
-        _drain_until(ws, "assistant")
+        _drain_until(ws, "ready")
         for i in range(0, len(audio), 1280):
             ws.send_bytes(audio[i:i + 1280])
         t, seen = _drain_until(ws, "user_transcript")
@@ -221,13 +224,57 @@ def _utterance_messages(ws) -> list[dict]:  # noqa: ANN001
             return seen
 
 
-def test_websocket_discards_the_assistants_own_echo_after_an_interruption(client):
-    """FakeSpeech "hears" a phrase from the greeting: after a barge-in at that point of the
-    greeting it is the assistant's own voice and must not become a turn. Without a barge-in,
+def test_websocket_starts_with_just_hello(client):
+    client.app.state.providers = FakeProviders(FakeLLM(blank()))
+    with client.websocket_connect("/ws/voice") as ws:
+        ws.send_text(json.dumps({"type": "hello", "form_state": {}, "today": "2026-12-24"}))
+        first, _ = _drain_until(ws, "assistant")
+        assert first["text"] == "Hello."
+    with client.websocket_connect("/ws/voice") as ws:            # guided mode: hello, then its first question
+        ws.send_text(json.dumps({"type": "hello", "interaction_mode": "guided", "form_state": {}, "today": "2026-12-24"}))
+        first, _ = _drain_until(ws, "assistant")
+        assert first["text"].startswith("Hello. Who was the activity with")
+
+
+def test_websocket_mic_sensitivity_comes_from_the_screen(client):
+    """A very soft voice (-36 dB) is not speech at Normal; at High it is, set in hello or later."""
+    import numpy as np
+    from tests.test_speech import load, mix, noise, silence
+
+    client.app.state.providers = FakeProviders(FakeLLM(blank()))
+    quiet = (load("clear.wav") * 10 ** (-36 / 20)).astype(np.int16)
+    clip = np.concatenate([silence(1), quiet, silence(1.5)])
+    audio = mix(clip, noise(len(clip), -68)).tobytes()
+
+    def heard(hello_extra: dict, later: str | None = None) -> bool:
+        with client.websocket_connect("/ws/voice") as ws:
+            ws.send_text(json.dumps({"type": "hello", "form_state": {}, "today": "2026-12-24", **hello_extra}))
+            _drain_until(ws, "assistant")                        # "Hello."
+            if later:
+                ws.send_text(json.dumps({"type": "mic_sensitivity", "level": later}))
+            for i in range(0, len(audio), 1280):
+                ws.send_bytes(audio[i:i + 1280])
+            ws.send_text(json.dumps({"type": "text", "text": "hello"}))   # then a typed turn ends the check
+            _, seen = _drain_until(ws, "assistant")
+            return any(m["type"] == "user_transcript" and m.get("source") == "speech" for m in seen)
+
+    assert heard({}) is False                                    # Normal, the default
+    assert heard({}, later="high") is True                       # changed on the screen mid-session
+    assert heard({"mic_sensitivity": "high"}) is True            # chosen before starting
+    assert heard({"mic_sensitivity": "high"}, later="normal") is False
+
+
+def test_websocket_discards_the_assistants_own_echo_after_an_interruption(client, monkeypatch):
+    """FakeSpeech "hears" the end of the assistant's last reply: after a barge-in at that point
+    of the reply it is the assistant's own voice and must not become a turn. Without a barge-in,
     or at another point of the reply, the same words are the user's and are kept."""
     import numpy as np
     from tests.test_speech import load, silence
 
+    heard = "Tell me the fund client or company executive."
+    async def transcribe(self, pcm16, sample_rate=16000, hint=None):  # noqa: ANN001, ANN202
+        return heard
+    monkeypatch.setattr(FakeSpeech, "transcribe", transcribe)
     client.app.state.providers = FakeProviders(FakeLLM(blank()))
     audio = np.concatenate([silence(0.6), load("clear.wav"), silence(1.2)]).tobytes()
 
@@ -238,16 +285,18 @@ def test_websocket_discards_the_assistants_own_echo_after_an_interruption(client
 
     with client.websocket_connect("/ws/voice") as ws:
         ws.send_text(json.dumps({"type": "hello", "form_state": {}, "today": "2026-12-24"}))
-        greeting, _ = _drain_until(ws, "assistant")
-        assert "I had a call with ABC Capital" in greeting["text"]
+        _drain_until(ws, "assistant")                            # "Hello."
+        ws.send_text(json.dumps({"type": "text", "text": "hello"}))
+        reply, _ = _drain_until(ws, "assistant")
+        assert reply["text"].endswith(heard)
 
-        # Interrupted while "...I had a call with ABC Capital..." was playing: echo, ignored.
-        ws.send_text(json.dumps({"type": "barge_in", "played_s": 5.5, "total_s": 7.0}))
+        # Interrupted while "...Tell me the fund client or company executive." was playing: echo, ignored.
+        ws.send_text(json.dumps({"type": "barge_in", "played_s": 6.8, "total_s": 7.0}))
         seen = speak(ws)
         assert not any(m["type"] == "user_transcript" for m in seen)
         assert not any(m.get("state") == "processing" for m in seen)
 
-        # Interrupted at the very start of the greeting: those words had not played yet.
+        # Interrupted at the very start of the reply: those words had not played yet.
         ws.send_text(json.dumps({"type": "barge_in", "played_s": 0.4, "total_s": 7.0}))
         seen = speak(ws)
         assert any(m["type"] == "user_transcript" for m in seen)

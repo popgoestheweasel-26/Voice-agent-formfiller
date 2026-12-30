@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { configureTts, onTtsEngine, playbackReferenceDb, speak, stopSpeaking, wavEnvelope } from "./tts";
+import { configureTts, onTtsEngine, playbackPosition, playbackReferenceDb, speak, speechChunks, stopSpeaking, wavEnvelope } from "./tts";
 
 class FakeAudio {
   static last: FakeAudio | null = null;
@@ -38,24 +38,24 @@ afterEach(() => {
 });
 
 describe("speech output", () => {
-  it("speaks with Piper through the local backend", async () => {
+  it("speaks with the backend's natural voice", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response("RIFF", { status: 200 }));
     const engines: string[] = [];
     onTtsEngine((e) => engines.push(e));
     const onStart = vi.fn();
     const onEnd = vi.fn();
     speak("Which one did you mean?", onStart, onEnd);
-    await flush(); await flush();
+    await vi.waitFor(() => expect(onStart).toHaveBeenCalled());
     expect(fetchSpy).toHaveBeenCalledWith("/api/tts", expect.objectContaining({ method: "POST" }));
     expect(JSON.parse(fetchSpy.mock.calls[0][1]!.body as string)).toEqual({ text: "Which one did you mean?" });
     expect(onStart).toHaveBeenCalled();
     FakeAudio.last!.onended!();
-    expect(onEnd).toHaveBeenCalled();
+    await vi.waitFor(() => expect(onEnd).toHaveBeenCalled());
     expect(engines).toEqual(["piper"]);
     expect(spoken).toEqual([]);
   });
 
-  it("falls back to an on-device browser voice, visibly, when Piper is unavailable", async () => {
+  it("falls back to an on-device browser voice, visibly, when the natural voice is unavailable", async () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
       new Response(JSON.stringify({ detail: "Piper voice 'x' is not downloaded." }), { status: 503 }));
     const notes: string[] = [];
@@ -63,7 +63,7 @@ describe("speech output", () => {
     speak("Saved.", () => {}, () => {});
     await flush(); await flush();
     expect(spoken).toEqual(["Saved."]);
-    expect(notes[0]).toMatch(/^browser: Piper unavailable: Piper voice 'x' is not downloaded/);
+    expect(notes[0]).toMatch(/^browser: Natural voice unavailable: Piper voice 'x' is not downloaded/);
     // Later replies go straight to the fallback instead of retrying Piper every time.
     speak("Next.", () => {}, () => {});
     expect(spoken).toEqual(["Saved.", "Next."]);
@@ -84,6 +84,80 @@ describe("speech output", () => {
   });
 });
 
+
+describe("speaking a reply sentence by sentence", () => {
+  it("says the first sentence alone, then the rest in pieces cut at sentence ends", () => {
+    expect(speechChunks("Got it. I've set the fund client to HDFC Fund Desk. What time was the meeting?"))
+      .toEqual(["Got it.", "I've set the fund client to HDFC Fund Desk. What time was the meeting?"]);
+    expect(speechChunks("The deal is 4.5 crore, e.g. the equity part. Save it?"))
+      .toEqual(["The deal is 4.5 crore, e.g. the equity part.", "Save it?"]);
+    expect(speechChunks("  One.   Two.  ")).toEqual(["One.", "Two."]);
+    expect(speechChunks("Here's the summary: a call with Sarah Chen about the equity fundraising, on December 29. Save it?"))
+      .toEqual(["Here's the summary:", "a call with Sarah Chen about the equity fundraising, on December 29. Save it?"]);
+    expect(speechChunks("Okay, done.")).toEqual(["Okay, done."]);            // short: not cut
+    expect(speechChunks("   ")).toEqual([]);
+    const long = Array.from({ length: 12 }, (_, i) => `Sentence number ${i + 1} is here.`).join(" ");
+    const parts = speechChunks(long, 70);
+    expect(parts[0]).toBe("Sentence number 1 is here.");
+    expect(parts.every((x) => x.length <= 70)).toBe(true);
+    expect(parts.join(" ")).toBe(long);
+  });
+
+  it("plays the pieces in order, making the next one while the current one plays", async () => {
+    const asked: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init: RequestInit) => {
+      asked.push(JSON.parse(init.body as string).text);
+      return new Response(wav([[1, 0.3]]), { status: 200 });
+    }));
+    const onStart = vi.fn();
+    const onEnd = vi.fn();
+    speak("Got it. I've set the fund client. What time was it?", onStart, onEnd);
+    await vi.waitFor(() => expect(FakeAudio.last).not.toBeNull());
+    const first = FakeAudio.last!;
+    await flush();
+    expect(asked).toEqual(["Got it.", "I've set the fund client. What time was it?"]);   // the second is ready early
+    expect(onStart).toHaveBeenCalledTimes(1);
+    (first as unknown as { currentTime: number }).currentTime = 0.5;
+    expect(playbackPosition()).toEqual({ played_s: 0.5, total_s: expect.any(Number) });
+    first.onended!();
+    await vi.waitFor(() => expect(FakeAudio.last).not.toBe(first));
+    (FakeAudio.last as unknown as { currentTime: number }).currentTime = 0.25;
+    expect(playbackPosition()).toEqual({ played_s: 1.25, total_s: 2 });                 // across both pieces
+    expect(onEnd).not.toHaveBeenCalled();
+    FakeAudio.last!.onended!();
+    await vi.waitFor(() => expect(onEnd).toHaveBeenCalledTimes(1));
+    expect(onStart).toHaveBeenCalledTimes(1);
+    expect(spoken).toEqual([]);
+  });
+
+  it("says the rest with the browser voice when a later piece cannot be made", async () => {
+    let n = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => (++n === 1
+      ? new Response(wav([[0.5, 0.3]]), { status: 200 })
+      : new Response(JSON.stringify({ detail: "Kokoro could not synthesize speech (Error)." }), { status: 503 }))));
+    const onEnd = vi.fn();
+    speak("First one. Then the second one.", () => {}, onEnd);
+    await vi.waitFor(() => expect(FakeAudio.last).not.toBeNull());
+    FakeAudio.last!.onended!();
+    await vi.waitFor(() => expect(spoken).toEqual(["Then the second one."]));
+    expect(onEnd).not.toHaveBeenCalled();                       // the browser voice ends it
+  });
+
+  it("stopping mid-reply plays nothing more", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(wav([[0.5, 0.3]]), { status: 200 })));
+    const onEnd = vi.fn();
+    speak("First one. Then the second one.", () => {}, onEnd);
+    await vi.waitFor(() => expect(FakeAudio.last).not.toBeNull());
+    const first = FakeAudio.last!;
+    stopSpeaking();
+    expect(first.paused).toBe(true);
+    first.onended?.();
+    await flush(); await flush();
+    expect(FakeAudio.last).toBe(first);
+    expect(onEnd).not.toHaveBeenCalled();
+    expect(playbackPosition()).toBeNull();
+  });
+});
 
 /** A PCM16 mono WAV: `parts` = [seconds, amplitude 0..1] of a 440 Hz tone. */
 function wav(parts: [number, number][], rate = 22050): ArrayBuffer {

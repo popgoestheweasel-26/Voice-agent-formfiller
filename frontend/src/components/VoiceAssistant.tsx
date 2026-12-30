@@ -8,7 +8,7 @@ import { useFormStore } from "../state/formStore";
 import { useUiStore } from "../state/uiStore";
 import {
   activityOf, clearSession, interruptAssistant, repeatQuestion, retry, sendText, setMode, setPanelOpen, startMic,
-  setBargeInSensitivity, startSession, stopSession, togglePause, toggleTts, useVoice, type Activity,
+  setBargeInSensitivity, setMicSensitivity, MIC_SENSITIVITIES, type MicSensitivity, startSession, stopSession, togglePause, toggleTts, useVoice, type Activity,
 } from "../voice/voiceSession";
 import { SENSITIVITIES, type Sensitivity } from "../voice/bargeIn";
 import { isRecording, useMeeting } from "../meeting/meetingRecorder";
@@ -71,7 +71,7 @@ function Orb({ activity, level, size = 64 }: { activity: Activity; level: number
 export function VoiceAssistant() {
   const state = useVoice();
   const activity = activityOf(state);
-  const { bargeIn, status, paused, mode, lines, lastQuestion, error, micError, panelOpen, micLevel, speaking, ttsOn } = state;
+  const { bargeIn, micSensitivity, status, paused, mode, lines, lastQuestion, error, micError, panelOpen, micLevel, speaking, ttsOn } = state;
   const values = useFormStore((s) => s.values);
   const setReviewOpen = useUiStore((s) => s.setReviewOpen);
   const [text, setText] = useState("");
@@ -150,6 +150,20 @@ export function VoiceAssistant() {
             aria-label="Interrupt sensitivity"
           >
             {SENSITIVITIES.map((s) => <option key={s} value={s}>{s}</option>)}
+          </select>
+        </label>
+        <label
+          className="flex items-center gap-1 text-slate-500"
+          title="How quiet a voice still counts as speech. Low for a noisy room (only a clear, close voice); High if you speak softly or sit away from the microphone."
+        >
+          Mic
+          <select
+            value={micSensitivity}
+            onChange={(e) => setMicSensitivity(e.target.value as MicSensitivity)}
+            className="rounded border border-slate-200 bg-white px-1 py-0.5 text-xs capitalize text-slate-700"
+            aria-label="Microphone sensitivity"
+          >
+            {MIC_SENSITIVITIES.map((s) => <option key={s} value={s}>{s}</option>)}
           </select>
         </label>
         <div className="ml-auto flex items-center gap-2" title={`${prog.filled} of ${prog.total} key fields filled`}>

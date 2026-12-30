@@ -1,4 +1,4 @@
-# Activity Voice Assistant (fully offline: Whisper + Ollama + Piper)
+# Activity Voice Assistant (fully offline: Whisper + Ollama + Kokoro)
 
 Fill in the **Activity** form by speaking or typing. Example:
 
@@ -14,7 +14,7 @@ While it fills the form, the assistant stops listening (the panel shows "mic pau
 |---|---|---|
 | Hearing (speech-to-text) | faster-whisper (`small`; `large-v3-turbo` on a GPU server) | Free |
 | Understanding | Ollama (`qwen2.5:3b`; `qwen3:8b` on a GPU server) | Free |
-| Speaking (text-to-speech) | Piper (`en_US-lessac-medium`) | Free |
+| Speaking (text-to-speech) | Kokoro (`af_heart`, a natural assistant-like voice); Piper (`en_US-lessac-medium`) as the fallback | Free |
 
 There are no API keys and no cloud services, and no internet is needed after the one-time model download. If a component fails, you see a clear error and the form stays as it was; nothing is ever sent elsewhere. (The one exception is opt-in: if you connect other applications and set a webhook address, events go to that address. See [Connecting other applications](#connecting-other-applications).)
 
@@ -28,13 +28,14 @@ backend/
     main.py              FastAPI app: REST API, /ws/voice, /api/tts, /api/providers/health
     voice_ws.py          One voice session: WebSocket protocol, VAD, turn queue, size limits
     config.py            All settings (from backend/.env)
-    download_models.py   python -m app.download_models  (Whisper model + Piper voice)
+    download_models.py   python -m app.download_models  (Whisper model + Kokoro and Piper voices)
     audio/vad.py         Energy VAD with adaptive noise floor -> utterances
     providers/
       base.py            Speech / LLM / TTS protocols, ProviderError, Health
       whisper_local.py   faster-whisper (model cached in memory)
       ollama_llm.py      Ollama /api/chat with JSON-schema constrained output (localhost only)
-      piper_tts.py       Piper voice (cached in memory) -> WAV
+      kokoro_tts.py      Kokoro voice (cached in memory) -> WAV, the default
+      piper_tts.py       Piper voice (cached in memory) -> WAV, the fallback
       registry.py        Builds the three local providers once; no fallback to anything remote
     assistant/
       engine.py          Turn engine: rule fast-paths -> LLM extraction -> grounding -> actions
@@ -48,7 +49,7 @@ backend/
     form_spec.py         Field definitions; ACTIVITY_FORMATS (the real Activity Format list)
     validation.py, notes.py, schemas.py, db.py, seed.py
   scripts/eval_llm.py    Benchmark Ollama models on 8 extraction cases
-  models/                Whisper models + models/piper/ voices (downloaded, git-ignored)
+  models/                Whisper models + models/kokoro/ + models/piper/ voices (downloaded, git-ignored)
     meetings/            Meeting notes, separate from the form:
       recorder.py        /ws/meeting session: resumable recording, pause-based windows, 15-min reminders
       summarize.py       One structured Ollama call per part (cached, done during the meeting), merge
@@ -64,7 +65,7 @@ backend/
 frontend/
   src/
     voice/voiceSession.ts  WebSocket client, mic streaming, half-duplex + barge-in
-    voice/tts.ts           Plays Piper audio; falls back to an on-device browser voice
+    voice/tts.ts           Plays the backend voice sentence by sentence; falls back to an on-device browser voice
     meeting/               Meeting recorder client (beep, reminder, wake lock), formatting, API
     components/            ActivityForm, Combobox, ReviewDialog, VoiceAssistant, ProviderBar, MeetingNotes
     state/formStore.ts     Form state = single source of truth (sources: AI / manual / default)
@@ -87,7 +88,7 @@ Browser mic ──16 kHz PCM──► /ws/voice ──► VAD ──utterance─
           └──────────────────────────────────────────────────────────────────────┘
                           │ apply_patch                         │ reply text
                           ▼                                     ▼
-          Browser form (React state)            POST /api/tts ──► Piper ──WAV──► speaker
+          Browser form (React state)            POST /api/tts ──► Kokoro ──WAV──► speaker
 ```
 
 **Why it is cheap and fast:**
@@ -96,7 +97,7 @@ Browser mic ──16 kHz PCM──► /ws/voice ──► VAD ──utterance─
 - Dates, times, choices and confirmations are parsed by rules.
 - The LLM runs only for free-form descriptions.
 - Ollama reuses the cached static system prompt.
-- Replies come from templates, and Piper speaks about 15 times faster than real time.
+- Replies come from templates. They are spoken sentence by sentence: the next sentence is made while the first plays, so speech starts in about a second.
 
 **Safety is enforced in code, not only in the prompt** (`assistant/actions.py`, `assistant/grounding.py`, `assistant/engine.py`):
 
@@ -141,11 +142,11 @@ npm install
 
 ```bash
 cd backend
-python -m app.download_models          # Whisper small (466 MB) + Piper voice (63 MB) -> backend/models/
+python -m app.download_models          # Whisper small (466 MB) + Kokoro (120 MB) + Piper voice (63 MB) -> backend/models/
 ollama pull qwen2.5:3b                 # 1.9 GB  (or qwen2.5:1.5b, 1.0 GB, faster)
 ```
 
-After this, no internet is needed. Whisper loads with `local_files_only=True`, and Piper reads its voice from `backend/models/piper/`.
+After this, no internet is needed. Whisper loads with `local_files_only=True`, and Kokoro and Piper read their voices from `backend/models/kokoro/` and `backend/models/piper/`.
 
 ## 5. Running
 
@@ -162,7 +163,7 @@ cd frontend && npm run dev
 Open http://localhost:5173 and click **Fill by voice**. The panel shows:
 - 🔒 "Private: everything runs on this computer"
 - "Connected"
-- "Hearing: Whisper small · Understanding: Ollama qwen2.5:3b · Voice: Piper (en_US-lessac-medium)"
+- "Hearing: Whisper small · Understanding: Ollama qwen2.5:3b · Voice: Natural voice (Kokoro af_heart)"
 
 You can also type into the panel, for example if no microphone is connected.
 
@@ -194,6 +195,8 @@ The assistant still never invents values. When a name matches two real records, 
 
 **Fastest setup on a CPU laptop:** `WHISPER_MODEL=base.en` and `OLLAMA_MODEL=qwen2.5:1.5b`. Fields fill about 7 s after you stop talking, instead of about 14 s with `small` + `qwen2.5:3b`. The cost is some accuracy: 7/8 on the benchmark, and weaker on strong accents. On this laptop the wait is mostly the language model writing its answer (about 90 tokens at 10 tokens/s for 3b, 20 for 1.5b). Shorter field names, more CPU threads and an optional-field schema were tried and didn't help. Two checks catch the small model's typical slips. A deal is kept only if one is named ("deal", "IPO", "placement"…) or it matches a real deal, so the topic isn't copied into the deal field. Notes that merely repeat the whole sentence are dropped when its details already went into their own fields. A GPU server brings the whole turn to about 2 s (estimate).
 
+**Microphone sensitivity** (`MIC_SENSITIVITY`, default `normal`; **Mic** in the panel, remembered per browser). How quiet a voice may be and still count as speech. Measured on a recorded sentence played at lower and lower volume: *Low* still hears it at 22 dB below normal speaking level, *Normal* at 32 dB, *High* at 40 dB. Steady room noise starts no turn at any setting. A change applies at once, also during a session.
+
 **Interrupting** (`BARGE_IN_SENSITIVITY`, default `normal`). The microphone also hears the assistant's own voice from the speakers. To tell that apart from the user, the browser compares the microphone with the loudness of the exact part of the reply that is playing, and learns how much of the speaker reaches the mic on that device. The learning uses only moments when nobody is talking. Only a voice clearly louder than that echo interrupts. Nothing interrupts while the reply is still being prepared, before any sound plays. As a second check, if what was heard after an interruption just repeats the words that were playing, the server ignores it and keeps listening.
 
 | Setting | Interrupts when | Use for |
@@ -220,14 +223,16 @@ Rule backups fill a date ("today", "on Monday"), time ("at 11 am"), format ("Zoo
 
 Run `python scripts/eval_llm.py qwen2.5:1.5b` to benchmark your own machine.
 
-**Piper voices** (`PIPER_VOICE`). Listen to samples at https://rhasspy.github.io/piper-samples. `medium` voices are about 63 MB, and `low` voices are smaller and faster but sound flatter.
+**The voice** (`TTS_ENGINE`, default `kokoro`). Kokoro is a small neural voice (82M parameters, Apache-2.0) that sounds like a modern voice assistant. It runs on the CPU: on a 4-thread laptop it makes speech at about 0.6× real time, so replies are spoken sentence by sentence and the first sentence starts in about a second. Pick its voice with `KOKORO_VOICE`: `af_heart` (warm US female, the default), `af_bella`, `af_nicole`, `af_sarah`, `am_michael` or `am_fenrir` (US male), `bf_emma` or `bf_isabella` (UK female), `bm_george` or `bm_lewis` (UK male). `KOKORO_SPEED` sets the speed (1.1 is a little faster). If Kokoro is not installed or downloaded, the Piper voice speaks instead and the health check says why.
+
+**Piper voices** (`PIPER_VOICE`, the fallback, or `TTS_ENGINE=piper` on a slow computer). Listen to samples at https://rhasspy.github.io/piper-samples. `medium` voices are about 63 MB, and `low` voices are smaller and faster but sound flatter.
 
 ```bash
 python -m app.download_models --voice en_GB-alan-medium    # then set PIPER_VOICE=en_GB-alan-medium
 ```
 
 - `PIPER_LENGTH_SCALE` sets the speed: 0.85 is faster, 1.2 is slower.
-- `TTS_ENGINE=browser` skips Piper and uses the browser's built-in on-device voice instead.
+- `TTS_ENGINE=browser` skips the backend voices and uses the browser's built-in on-device voice instead.
 
 ## Meeting notes
 
@@ -345,6 +350,8 @@ Tests that need Ollama, a Whisper model or a Piper voice skip themselves when th
 | Every turn is slow (more than 10 s) | Use the fastest setup: `WHISPER_MODEL=base.en` and `OLLAMA_MODEL=qwen2.5:1.5b` (see Configuration). Close other heavy apps. |
 | "Requested device not found" / no microphone | Connect a mic and press **Retry mic**. Meanwhile, type in the panel. |
 | Sentences are cut off | Raise `END_SILENCE_MS` (for example to 1200). |
+| It doesn't react when I speak softly, or only to some words | Set **Mic** to *High* in the panel (or `MIC_SENSITIVITY=high` for everyone). |
+| Other people or room noise start turns | Set **Mic** to *Low*: only a clear voice close to the microphone counts. |
 | Assistant keeps listening after I stop | Fixed: the noise level is now learned from the last 2 s, so a fan or office noise no longer keeps the turn open. Press **Pause** to end a turn at once. |
 | Assistant stops by itself, as if interrupted, while it is still asking | The mic is picking up its voice too strongly (loud speakers, speakerphone). Set **Interrupt** to *Low* in the panel, or `BARGE_IN_SENSITIVITY=low` for everyone. *Off* never interrupts. |
 | Assistant doesn't stop when I talk over it | Set **Interrupt** to *High*, or use a headset. On *Off* it never stops. |

@@ -34,9 +34,15 @@ export interface ActiveProviders {
   llm: { provider: string; model: string; ok: boolean; detail: string };
 }
 
+/** How quiet a voice still counts as speech (the server's voice detector does the work). */
+export type MicSensitivity = "low" | "normal" | "high";
+export const MIC_SENSITIVITIES: MicSensitivity[] = ["low", "normal", "high"];
+
 interface VoiceState {
   /** How easily talking over the assistant interrupts it. */
   bargeIn: Sensitivity;
+  /** Low: only a clear, close voice (noisy rooms). High: also a soft or distant voice. */
+  micSensitivity: MicSensitivity;
   status: ConnStatus;
   phase: Phase;
   providers: ActiveProviders | null;
@@ -56,6 +62,7 @@ interface VoiceState {
 }
 
 const SENSITIVITY_KEY = "voice.bargeIn"; // this browser's own choice, if any
+const MIC_KEY = "voice.micSensitivity";
 
 export const useVoice = create<VoiceState>(() => ({
   status: "idle",
@@ -75,6 +82,7 @@ export const useVoice = create<VoiceState>(() => ({
   micError: null,
   panelOpen: false,
   bargeIn: storedSensitivity() ?? "normal",
+  micSensitivity: storedMicSensitivity() ?? "normal",
 }));
 
 export function activityOf(s: VoiceState): Activity {
@@ -284,6 +292,7 @@ function connect(): Promise<void> {
       socket.send(JSON.stringify({
         type: "hello",
         interaction_mode: s.mode,
+        mic_sensitivity: s.micSensitivity,
         form_state: toSnapshot(),
         timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         today: nowDefaults().date,
@@ -388,6 +397,29 @@ export function setBargeInSensitivity(level: Sensitivity): void {
   try { localStorage.setItem(SENSITIVITY_KEY, level); } catch { /* private mode */ }
   useVoice.setState({ bargeIn: level });
   bargeIn.setSensitivity(level);
+}
+
+function storedMicSensitivity(): MicSensitivity | null {
+  try {
+    const v = localStorage.getItem(MIC_KEY);
+    return MIC_SENSITIVITIES.includes(v as MicSensitivity) ? (v as MicSensitivity) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The server's default (MIC_SENSITIVITY), unless this browser has its own choice. */
+export function configureMic(serverDefault: string | undefined): void {
+  if (storedMicSensitivity() || !MIC_SENSITIVITIES.includes(serverDefault as MicSensitivity)) return;
+  useVoice.setState({ micSensitivity: serverDefault as MicSensitivity });
+}
+
+/** Remembered in this browser and applied to a running session at once. */
+export function setMicSensitivity(level: MicSensitivity): void {
+  if (!MIC_SENSITIVITIES.includes(level)) return;
+  try { localStorage.setItem(MIC_KEY, level); } catch { /* private mode */ }
+  useVoice.setState({ micSensitivity: level });
+  send({ type: "mic_sensitivity", level });
 }
 
 export function toggleTts(): void {

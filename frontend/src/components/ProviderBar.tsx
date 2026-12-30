@@ -4,7 +4,8 @@ import { fetchProviderHealth } from "../lib/api";
 import type { ProviderHealth } from "../types";
 import { useVoice } from "../voice/voiceSession";
 
-const VOICE_LABEL = { piper: "Piper", browser: "Browser (on-device)", none: "Text only" } as const;
+const VOICE_LABEL = { piper: "Natural voice", browser: "Browser (on-device)", none: "Text only" } as const;
+const ENGINE_NAME: Record<string, string> = { kokoro: "Kokoro", piper: "Piper" };
 
 /** Active local models, backend status and the privacy indicator. */
 export function ProviderBar() {
@@ -28,7 +29,8 @@ export function ProviderBar() {
 
   const speechModel = active?.speech.model || health?.speech.model || "—";
   const llmModel = active?.llm.model || health?.llm.model || "—";
-  const voiceModel = ttsEngine === "piper" && health?.tts.provider === "piper" ? health.tts.model : "";
+  const engine = health ? ENGINE_NAME[health.tts.provider] : undefined;
+  const voiceModel = ttsEngine === "piper" && engine ? `${engine} ${health?.tts.model ?? ""}`.trim() : "";
   const problem = health && !health.ready ? (!health.llm.ok ? health.llm.detail : health.speech.detail) : null;
 
   return (

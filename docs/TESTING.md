@@ -42,8 +42,9 @@ cd backend && python scripts/eval_llm.py qwen2.5:3b qwen2.5:1.5b
 2. Open http://localhost:5173, click **Fill by voice**, and check the panel:
    - 🔒 "Private: everything runs on this computer"
    - "Connected"
-   - "Hearing: Whisper small · Understanding: Ollama qwen2.5:3b · Voice: Piper (en_US-lessac-medium)"
-   - The greeting is spoken in the Piper voice.
+   - "Hearing: Whisper small · Understanding: Ollama qwen2.5:3b · Voice: Natural voice (Kokoro af_heart)"
+   - The assistant says just "Hello." in the Kokoro voice, then listens. (In guided mode it
+     goes on with its first question: "Hello. Who was the activity with?")
 
 The demo catalog is in `backend/app/seed.py`. Start each scenario from a fresh page. You can type into the panel instead of speaking.
 

@@ -11,7 +11,7 @@ import { fetchMeta } from "./lib/api";
 import { clock } from "./meeting/format";
 import { isRecording, useElapsed, useMeeting } from "./meeting/meetingRecorder";
 import { configureTts } from "./voice/tts";
-import { configureBargeIn } from "./voice/voiceSession";
+import { configureBargeIn, configureMic } from "./voice/voiceSession";
 import { useUiStore } from "./state/uiStore";
 
 export default function App() {
@@ -28,7 +28,7 @@ export default function App() {
   const resumable = useMeeting((s) => s.resumable !== null && s.status === "idle");
 
   useEffect(() => {
-    fetchMeta().then((m) => { setMeta(m); configureTts(m.tts_engine !== "browser"); configureBargeIn(m.barge_in); }).catch(() => toast("Could not reach the backend. Start it on port 8000.", "error"));
+    fetchMeta().then((m) => { setMeta(m); configureTts(m.tts_engine !== "browser"); configureBargeIn(m.barge_in); configureMic(m.mic_sensitivity); }).catch(() => toast("Could not reach the backend. Start it on port 8000.", "error"));
   }, [setMeta, toast]);
 
   // After a review has been opened once, keep highlighting missing required fields.

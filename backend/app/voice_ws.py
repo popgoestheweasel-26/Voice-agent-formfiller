@@ -2,12 +2,13 @@
 
 Browser -> server
   binary                 16 kHz mono PCM16 microphone audio (max 64 KB per frame)
-  {"type":"hello", interaction_mode, form_state, today, timezone}   (first)
+  {"type":"hello", interaction_mode, form_state, today, timezone, mic_sensitivity}   (first)
   {"type":"text", text}                      typed message
   {"type":"flush"}                           end the current utterance now (pause)
   {"type":"barge_in", played_s, total_s}     the user talked over the reply (at played_s of
                                              total_s seconds, if known); audio follows
   {"type":"interaction_mode", mode}          user switched continuous/guided in the UI
+  {"type":"mic_sensitivity", level}          low | normal | high: how quiet a voice still counts
   {"type":"form_state", state, manual_fields}
   {"type":"patch_result"|"action_result", request_id, result, state}
 
@@ -126,6 +127,7 @@ class VoiceSession:
         self.hint = catalog.name_hints() if catalog is not None and settings.whisper_name_hints else None
         self.segmenter = Segmenter(VadConfig(end_silence_ms=settings.end_silence_ms,
                                              max_utterance_s=settings.max_utterance_s))
+        self.segmenter.set_sensitivity(settings.mic_sensitivity)
 
     # ------------------------------------------------------- FrontendPort
     def current_state(self) -> FormSnapshot:
@@ -188,6 +190,7 @@ class VoiceSession:
         except ValueError:
             self.today = date.today()
         interaction = hello.get("interaction_mode") if hello.get("interaction_mode") in ("continuous", "guided") else "continuous"
+        self.segmenter.set_sensitivity(hello.get("mic_sensitivity") or self.settings.mic_sensitivity)
 
         speech, llm = self.providers.pipeline()
         self.speech = speech
@@ -203,7 +206,7 @@ class VoiceSession:
 
         self.engine = Engine(self.catalog, self, llm, lambda: self.today,
                              strict=self.settings.strict_validation, mode=interaction)
-        greet = self.engine.greeting()
+        greet = self.engine.greeting()                     # "Hello." (guided mode: and its first question)
         await self._send({"type": "assistant", "text": greet.reply, "kind": greet.kind})
         await self._state("listening")
 
@@ -276,6 +279,8 @@ class VoiceSession:
                 self._barge_at = (None, None)
         elif kind == "flush":
             self._on_events(self.segmenter.flush())
+        elif kind == "mic_sensitivity":
+            self.segmenter.set_sensitivity(msg.get("level"))
         elif kind == "interaction_mode" and msg.get("mode") in ("continuous", "guided") and self.engine:
             self.engine.set_mode(msg["mode"])
             self._enqueue(("mode_changed", msg["mode"]))

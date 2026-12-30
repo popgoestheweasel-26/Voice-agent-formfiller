@@ -178,3 +178,38 @@ def test_sentence_pauses_split_but_words_are_never_cut():
     long = load("long.wav")  # 5 sentences separated by ~0.9 s pauses
     events = stream(Segmenter(VadConfig()), np.concatenate([silence(1), long, silence(2)]))
     assert len(utterances(events)) == 5
+
+
+# ----------------------------------------------------------------- microphone sensitivity
+def _soft(gain_db: float) -> np.ndarray:
+    quiet = (load("clear.wav") * 10 ** (gain_db / 20)).astype(np.int16)
+    clip = np.concatenate([silence(1), quiet, silence(1.5)])
+    return mix(clip, noise(len(clip), -68))
+
+
+@pytest.mark.parametrize("gain_db, heard_at", [
+    (0, {"low", "normal", "high"}),        # ordinary speech: every level
+    (-28, {"normal", "high"}),             # a softer voice: Low ignores it
+    (-36, {"high"}),                       # very soft or far from the microphone: only High
+])
+def test_mic_sensitivity_sets_how_quiet_a_voice_still_counts(gain_db, heard_at):
+    for level in ("low", "normal", "high"):
+        seg = Segmenter()
+        seg.set_sensitivity(level)
+        assert seg.sensitivity == level
+        assert bool(utterances(stream(seg, _soft(gain_db)))) == (level in heard_at), (gain_db, level)
+
+
+@pytest.mark.parametrize("level", ["low", "normal", "high"])
+def test_no_sensitivity_takes_steady_room_noise_for_speech(level):
+    seg = Segmenter()
+    seg.set_sensitivity(level)
+    assert utterances(stream(seg, noise(SR * 5, -45))) == []
+
+
+def test_an_unknown_sensitivity_is_ignored():
+    seg = Segmenter()
+    seg.set_sensitivity("loudest")
+    seg.set_sensitivity(None)
+    assert seg.sensitivity == "normal"
+

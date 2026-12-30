@@ -74,11 +74,14 @@ class Settings:
     ollama_keep_alive: str
     ollama_num_ctx: int
     # Speech output
-    tts_engine: str                 # piper | browser
+    tts_engine: str                 # kokoro | piper | browser
     piper_voice: str                # e.g. en_US-lessac-medium
     piper_voice_dir: Path
     piper_length_scale: float       # >1 slower, <1 faster
-    piper_preload: bool
+    piper_preload: bool             # load the speech voice at start (TTS_PRELOAD / PIPER_PRELOAD)
+    kokoro_voice: str               # e.g. af_heart
+    kokoro_model_dir: Path
+    kokoro_speed: float             # >1 faster, <1 slower
     # App
     allowed_origins: list[str]
     database_path: Path
@@ -88,6 +91,7 @@ class Settings:
     max_utterance_s: int
     end_silence_ms: int
     barge_in_sensitivity: str       # off | low | normal | high: talking over the assistant
+    mic_sensitivity: str            # low | normal | high: how quiet a voice still counts as speech
     # Meeting recorder (separate from the Activity form: own database and audio folder)
     meetings_database_path: Path
     meetings_dir: Path
@@ -129,11 +133,15 @@ class Settings:
 def get_settings() -> Settings:
     origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
     language = os.getenv("WHISPER_LANGUAGE", "en").strip() or None
-    tts = os.getenv("TTS_ENGINE", "piper").strip().lower()
+    tts = os.getenv("TTS_ENGINE", "kokoro").strip().lower()
     try:
         length_scale = min(max(float(os.getenv("PIPER_LENGTH_SCALE", "1.0")), 0.5), 2.0)
     except ValueError:
         length_scale = 1.0
+    try:
+        kokoro_speed = min(max(float(os.getenv("KOKORO_SPEED", "1.0")), 0.5), 2.0)
+    except ValueError:
+        kokoro_speed = 1.0
     database_path = _path(os.getenv("DATABASE_PATH", "data/activity.db"))
     # The files the Configuration tab writes live beside the database (a folder the service can
     # write to on a server), unless they are given a place of their own.
@@ -151,11 +159,14 @@ def get_settings() -> Settings:
         ollama_timeout_s=float(os.getenv("OLLAMA_TIMEOUT_S", "120")),
         ollama_keep_alive=os.getenv("OLLAMA_KEEP_ALIVE", "30m"),
         ollama_num_ctx=_int("OLLAMA_NUM_CTX", 4096),
-        tts_engine=tts if tts in ("piper", "browser") else "piper",
+        tts_engine=tts if tts in ("kokoro", "piper", "browser") else "kokoro",
         piper_voice=os.getenv("PIPER_VOICE", "en_US-lessac-medium").strip(),
         piper_voice_dir=_path(os.getenv("PIPER_VOICE_DIR", "models/piper")),
         piper_length_scale=length_scale,
-        piper_preload=_bool("PIPER_PRELOAD", True),
+        piper_preload=_bool("TTS_PRELOAD", _bool("PIPER_PRELOAD", True)),
+        kokoro_voice=os.getenv("KOKORO_VOICE", "af_heart").strip() or "af_heart",
+        kokoro_model_dir=_path(os.getenv("KOKORO_MODEL_DIR", "models/kokoro")),
+        kokoro_speed=kokoro_speed,
         allowed_origins=[o.strip() for o in origins.split(",") if o.strip()],
         database_path=database_path,
         upload_dir=_path(os.getenv("UPLOAD_DIR", "data/uploads")),
@@ -167,6 +178,7 @@ def get_settings() -> Settings:
         max_utterance_s=_int("MAX_UTTERANCE_SECONDS", 30),
         end_silence_ms=_int("END_SILENCE_MS", 800),
         barge_in_sensitivity=_choice("BARGE_IN_SENSITIVITY", ("off", "low", "normal", "high"), "normal"),
+        mic_sensitivity=_choice("MIC_SENSITIVITY", ("low", "normal", "high"), "normal"),
         meetings_database_path=_path(os.getenv("MEETINGS_DATABASE_PATH", "data/meetings.db")),
         meetings_dir=_path(os.getenv("MEETINGS_DIR", "data/meetings")),
         meeting_reminder_s=max(_float("MEETING_REMINDER_MINUTES", 15.0), 0.01) * 60,

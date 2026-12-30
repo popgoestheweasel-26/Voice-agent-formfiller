@@ -323,7 +323,7 @@ Write-Note "Allowed origins: $(Get-EnvValue $EnvFile 'ALLOWED_ORIGINS')"
 # ---- 7. Speech models -----------------------------------------------------------------------------
 $HfHome = Join-Path $Backend "models\.hf"
 if (-not $SkipModels) {
-    Write-Step "Downloading the speech models (one time; Whisper $WhisperModel and the Piper voice)"
+    Write-Step "Downloading the speech models (one time; Whisper $WhisperModel, the Kokoro voice and the Piper voice)"
     $env:HF_HOME = $HfHome
     Push-Location $Backend
     try { Invoke-Native $VenvPython @("-m", "app.download_models") } finally { Pop-Location }

@@ -2,7 +2,8 @@ ACTIVITY VOICE ASSISTANT - SERVER DEPLOYMENT PACKAGE
 =====================================================
 
 One server runs everything: speech to text (Whisper), understanding (Ollama), spoken replies
-(Piper), the web screen (Activity form by voice, Meeting notes) and the API other applications
+(Kokoro, a natural assistant-like voice; Piper as the fallback), the web screen (Activity form
+by voice, Meeting notes) and the API other applications
 use. No cloud AI and no per-use cost. Users only need a browser on a laptop or phone.
 
     Users' browsers ----https----+

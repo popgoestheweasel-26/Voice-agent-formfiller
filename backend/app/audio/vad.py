@@ -31,6 +31,15 @@ class VadConfig:
     floor_min_dbfs: float = -70.0  # digital silence must not drag the floor down
 
 
+# Microphone sensitivity: how quiet a voice may be and still count as speech.
+#   (absolute floor dBFS, dB above the room's noise, 30 ms frames of speech to start)
+SENSITIVITY = {
+    "low": (-42.0, 14.0, 5),      # loud rooms, other people talking nearby: only clear, close speech
+    "normal": (-50.0, 10.0, 4),
+    "high": (-58.0, 6.0, 3),      # soft voice, quiet room or a microphone further away
+}
+
+
 def _dbfs(frame: np.ndarray) -> float:
     rms = float(np.sqrt(np.mean(np.square(frame.astype(np.float32) / 32768.0)) + 1e-12))
     return 20.0 * np.log10(rms + 1e-12)
@@ -53,6 +62,16 @@ class Segmenter:
     @property
     def in_speech(self) -> bool:
         return self._in_speech
+
+    @property
+    def sensitivity(self) -> str:
+        level = (self.cfg.min_dbfs, self.cfg.snr_db, self.cfg.start_frames)
+        return next((k for k, v in SENSITIVITY.items() if v == level), "custom")
+
+    def set_sensitivity(self, level: object) -> None:
+        """low | normal | high (anything else is ignored). The learned noise floor is kept."""
+        if isinstance(level, str) and level in SENSITIVITY:
+            self.cfg.min_dbfs, self.cfg.snr_db, self.cfg.start_frames = SENSITIVITY[level]
 
     def _is_speech(self, frame: np.ndarray) -> bool:
         db = max(_dbfs(frame), self.cfg.floor_min_dbfs)

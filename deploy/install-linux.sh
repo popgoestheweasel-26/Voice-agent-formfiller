@@ -172,7 +172,7 @@ note "Whisper: $WHISPER   Ollama: $OLLAMA_MODEL"
 note "Allowed origins: $(get_env "$ENVF" ALLOWED_ORIGINS)"
 
 if [ "$SKIP_MODELS" = 0 ]; then
-  step "Speech models (one time: Whisper $WHISPER and the Piper voice)"
+  step "Speech models (one time: Whisper $WHISPER, the Kokoro voice and the Piper voice)"
   sudo -u "$USER_NAME" HF_HOME="$APP/backend/models/.hf" .venv/bin/python -m app.download_models
 fi
 

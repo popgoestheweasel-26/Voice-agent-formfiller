@@ -10,7 +10,9 @@ httpx>=0.27            # Ollama client (localhost only)
 faster-whisper>=1.1
 numpy>=1.26
 
-# Speech output (free, runs on CPU). Note: piper-tts is GPL-3.0 licensed.
+# Speech output (free, runs on CPU). Kokoro: the natural default voice (model Apache-2.0;
+# kokoro-onnx MIT). Piper: the fallback voice. Note: piper-tts and espeak-ng are GPL-3.0 licensed.
+kokoro-onnx>=0.4
 piper-tts>=1.3
 
 # Tests

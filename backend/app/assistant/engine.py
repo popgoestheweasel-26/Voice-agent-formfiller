@@ -112,11 +112,12 @@ class Engine:
         self.mode = mode
 
     def greeting(self) -> TurnOutput:
+        """What the assistant says when the session starts: just "Hello." In guided mode its
+        first question follows (that starts the step-by-step filling)."""
         if self.mode == "guided":
-            q = self._next_question() or ""
-            return self._out(f"Hi. Let's fill in the activity together. {q}".strip(), "question")
-        return self._out("Hi. Describe the activity and I'll fill in the form. "
-                         "For example: I had a call with ABC Capital today at 3 PM about portfolio strategy.", "info")
+            q = self._next_question()
+            return self._out(f"Hello. {q}" if q else "Hello.", "question")
+        return self._out("Hello.", "info")
 
     async def handle(self, utterance: str) -> TurnOutput | None:
         u = " ".join((utterance or "").split())[:MAX_UTTERANCE_CHARS]

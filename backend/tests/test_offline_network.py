@@ -150,6 +150,19 @@ async def test_real_piper_speaks_without_network(no_internet):
     assert 2 < seconds < 10
 
 
+async def test_real_kokoro_speaks_without_network(no_internet):
+    kokoro = Providers(get_settings()).kokoro()
+    if not kokoro.usable:
+        pytest.skip("Kokoro not installed or not downloaded")
+    wav = await kokoro.synthesize("I found two clients named Rahul Sharma. Which one did you mean?")
+    import io
+    import wave
+    with wave.open(io.BytesIO(wav)) as w:
+        seconds = w.getnframes() / w.getframerate()
+        assert w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getframerate() == 24000
+    assert 2 < seconds < 10
+
+
 async def test_ollama_down_is_reported_not_rerouted(no_internet):
     llm = OllamaLLM("http://127.0.0.1:9", "x", 2, "1m", 2048)  # nothing listens on port 9
     browser = FakeBrowser()
